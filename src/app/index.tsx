@@ -14,6 +14,7 @@ import type { LatLng, Place } from '@/data/types';
 import { useTheme } from '@/hooks/use-theme';
 import { tripStore, useTripStore } from '@/state/trip-store';
 import { haversine } from '@/utils/geo';
+import { addToHistory } from '@/utils/search-history';
 import { snapOriginToStreet } from '@/utils/street-snap';
 
 type PickerMode = 'none' | 'origin' | 'destination';
@@ -196,6 +197,9 @@ export default function HomeScreen() {
     };
     if (refine.kind === 'origin') tripStore.setOrigin(refined);
     else tripStore.setDestination(refined);
+    // Persist to the per-kind history. Fire-and-forget — the persistence
+    // race shouldn't block the UI transition out of refine mode.
+    addToHistory(refine.kind, refined).catch(() => {});
     setRefine(null);
     setPendingLocation(null);
   }, [refine, pendingLocation, snapping, validateAgainstOther]);
@@ -397,6 +401,7 @@ export default function HomeScreen() {
       <DestinationPicker
         visible={pickerOpen !== 'none'}
         title={pickerOpen === 'origin' ? 'Selecciona tu origen' : '¿A dónde vamos?'}
+        kind={pickerOpen === 'origin' ? 'origin' : 'destination'}
         showCurrentLocation
         onClose={() => setPickerOpen('none')}
         onSelect={async (place) => {
@@ -424,6 +429,17 @@ export default function HomeScreen() {
             } finally {
               setSnapping(false);
             }
+            return;
+          }
+
+          // History entries are already refined (their location was saved
+          // after the user dragged it into place / it was street-snapped).
+          // Skip the refine flow so picking a frequent place is one tap.
+          if (place.id.endsWith('-refined')) {
+            if (!validateAgainstOther(kind, place.location)) return;
+            if (kind === 'origin') tripStore.setOrigin(place);
+            else tripStore.setDestination(place);
+            addToHistory(kind, place).catch(() => {});
             return;
           }
 

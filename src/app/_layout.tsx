@@ -21,7 +21,6 @@ export default function RootLayout() {
           }}>
           <Stack.Screen name="index" />
           <Stack.Screen name="route-options" options={{ animation: 'slide_from_bottom' }} />
-          <Stack.Screen name="tracking" />
         </Stack>
       </ThemeProvider>
     </GestureHandlerRootView>

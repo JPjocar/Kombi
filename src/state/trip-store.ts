@@ -1,19 +1,17 @@
 import { useSyncExternalStore } from 'react';
 
-import type { LatLng, Place, RouteMatch } from '@/data/types';
+import type { LatLng, Place } from '@/data/types';
 
 type TripState = {
   origin: Place | null;
   destination: Place | null;
   userLocation: LatLng | null;
-  selectedMatch: RouteMatch | null;
 };
 
 let state: TripState = {
   origin: null,
   destination: null,
   userLocation: null,
-  selectedMatch: null,
 };
 
 const listeners = new Set<() => void>();
@@ -38,12 +36,8 @@ export const tripStore = {
     state = { ...state, userLocation };
     emit();
   },
-  setSelectedMatch(selectedMatch: RouteMatch | null) {
-    state = { ...state, selectedMatch };
-    emit();
-  },
   reset() {
-    state = { origin: null, destination: null, userLocation: null, selectedMatch: null };
+    state = { origin: null, destination: null, userLocation: null };
     emit();
   },
   subscribe(listener: () => void) {

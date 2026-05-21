@@ -1,5 +1,5 @@
 import * as Location from 'expo-location';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -19,11 +19,14 @@ import { Brand, Radius, Spacing } from '@/constants/theme';
 import type { Place } from '@/data/types';
 import { useTheme } from '@/hooks/use-theme';
 import { usePlacesSearch } from '@/hooks/use-places-search';
+import { clearHistory, getHistory, type HistoryKind } from '@/utils/search-history';
 import { getPlaceDetails, type PlacePrediction } from '@/utils/places-service';
 
 export type DestinationPickerProps = {
   visible: boolean;
   title?: string;
+  /** Which list to read/write history against. */
+  kind: HistoryKind;
   /** Show the "Current location" entry at the top. */
   showCurrentLocation?: boolean;
   onClose: () => void;
@@ -32,13 +35,15 @@ export type DestinationPickerProps = {
 
 type ListItem =
   | { kind: 'currentLocation' }
-  | { kind: 'sectionHeader'; label: string }
+  | { kind: 'sectionHeader'; label: string; action?: { label: string; onPress: () => void } }
+  | { kind: 'history'; place: Place }
   | { kind: 'prediction'; prediction: PlacePrediction }
   | { kind: 'empty'; label: string };
 
 export function DestinationPicker({
   visible,
   title = '¿A dónde vamos?',
+  kind,
   showCurrentLocation = true,
   onClose,
   onSelect,
@@ -47,8 +52,23 @@ export function DestinationPicker({
   const [query, setQuery] = useState('');
   const [resolvingGps, setResolvingGps] = useState(false);
   const [fetchingDetails, setFetchingDetails] = useState<string | null>(null);
+  const [history, setHistory] = useState<Place[]>([]);
 
   const { results, loading, sessionToken, resetSession } = usePlacesSearch(query);
+
+  // Reload the per-kind history whenever the modal opens so the list
+  // reflects whatever was saved during prior sessions or earlier picks
+  // in the same session.
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    getHistory(kind).then((entries) => {
+      if (!cancelled) setHistory(entries);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, kind]);
 
   const useCurrentLocation = async () => {
     setResolvingGps(true);
@@ -107,9 +127,35 @@ export function DestinationPicker({
     }
   };
 
-  // "Mi ubicación actual" is always pinned at the top. Below it we only
-  // surface live Places autocomplete results — no canned shortcuts, since
-  // hardcoded coordinates can drift from reality.
+  const handleHistoryPress = (place: Place) => {
+    onSelect(place);
+    setQuery('');
+  };
+
+  const handleClearHistory = () => {
+    Alert.alert(
+      'Borrar historial',
+      `¿Borrar el historial de ${kind === 'origin' ? 'orígenes' : 'destinos'}?`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Borrar',
+          style: 'destructive',
+          onPress: async () => {
+            await clearHistory(kind);
+            setHistory([]);
+          },
+        },
+      ],
+    );
+  };
+
+  // List composition:
+  //  - "Mi ubicación actual" stays pinned on top when enabled.
+  //  - With no query, we surface the per-kind history. First time it's
+  //    empty so we show a friendly hint instead.
+  //  - As soon as the user types ≥ 2 chars we switch to live Places
+  //    autocomplete results.
   const trimmed = query.trim();
   const isSearching = trimmed.length >= 2;
   const items: ListItem[] = [];
@@ -121,10 +167,20 @@ export function DestinationPicker({
     } else if (!loading) {
       items.push({ kind: 'empty', label: 'Sin coincidencias. Prueba otro término.' });
     }
+  } else if (history.length > 0) {
+    items.push({
+      kind: 'sectionHeader',
+      label: kind === 'origin' ? 'Orígenes recientes' : 'Destinos recientes',
+      action: { label: 'Borrar', onPress: handleClearHistory },
+    });
+    history.forEach((place) => items.push({ kind: 'history', place }));
   } else {
     items.push({
       kind: 'empty',
-      label: 'Escribe el nombre de un lugar, calle o dirección para buscar.',
+      label:
+        kind === 'origin'
+          ? 'Aún no tienes orígenes recientes. Busca una calle o lugar para empezar.'
+          : 'Aún no tienes destinos recientes. Busca una calle o lugar para empezar.',
     });
   }
 
@@ -187,6 +243,7 @@ export function DestinationPicker({
                 fetchingDetails,
                 onCurrentLocation: useCurrentLocation,
                 onPrediction: handlePrediction,
+                onHistory: handleHistoryPress,
               })
             }
             ListFooterComponent={
@@ -207,6 +264,7 @@ function keyForItem(item: ListItem, index: number): string {
   switch (item.kind) {
     case 'currentLocation': return 'curr';
     case 'sectionHeader': return `section-${item.label}-${index}`;
+    case 'history': return `hist-${item.place.id}-${index}`;
     case 'prediction': return `pred-${item.prediction.placeId}`;
     case 'empty': return `empty-${index}`;
   }
@@ -219,6 +277,7 @@ function renderItem({
   fetchingDetails,
   onCurrentLocation,
   onPrediction,
+  onHistory,
 }: {
   item: ListItem;
   theme: ReturnType<typeof useTheme>;
@@ -226,6 +285,7 @@ function renderItem({
   fetchingDetails: string | null;
   onCurrentLocation: () => void;
   onPrediction: (prediction: PlacePrediction) => void;
+  onHistory: (place: Place) => void;
 }) {
   if (item.kind === 'currentLocation') {
     return (
@@ -261,18 +321,24 @@ function renderItem({
 
   if (item.kind === 'sectionHeader') {
     return (
-      <ThemedText
-        type="small"
-        themeColor="textMuted"
-        style={{
-          textTransform: 'uppercase',
-          letterSpacing: 0.5,
-          fontWeight: '700',
-          marginTop: Spacing.three,
-          marginBottom: Spacing.two,
-        }}>
-        {item.label}
-      </ThemedText>
+      <View style={styles.sectionHeaderRow}>
+        <ThemedText
+          type="small"
+          themeColor="textMuted"
+          style={styles.sectionHeaderLabel}>
+          {item.label}
+        </ThemedText>
+        {item.action && (
+          <Pressable
+            onPress={item.action.onPress}
+            hitSlop={8}
+            style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}>
+            <ThemedText type="small" style={{ color: Brand.primary, fontWeight: '700' }}>
+              {item.action.label}
+            </ThemedText>
+          </Pressable>
+        )}
+      </View>
     );
   }
 
@@ -283,6 +349,28 @@ function renderItem({
         style={{ paddingVertical: Spacing.three, textAlign: 'center' }}>
         {item.label}
       </ThemedText>
+    );
+  }
+
+  if (item.kind === 'history') {
+    return (
+      <Pressable
+        onPress={() => onHistory(item.place)}
+        style={({ pressed }) => [styles.item, { opacity: pressed ? 0.65 : 1 }]}>
+        <View style={[styles.itemIcon, { backgroundColor: theme.backgroundElement }]}>
+          <ThemedText style={{ fontSize: 16 }}>🕘</ThemedText>
+        </View>
+        <View style={{ flex: 1 }}>
+          <ThemedText style={{ fontWeight: '600' }} numberOfLines={1}>
+            {item.place.name}
+          </ThemedText>
+          {item.place.hint ? (
+            <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
+              {item.place.hint}
+            </ThemedText>
+          ) : null}
+        </View>
+      </Pressable>
     );
   }
 
@@ -382,5 +470,17 @@ const styles = StyleSheet.create({
     borderRadius: Radius.md,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: Spacing.three,
+    marginBottom: Spacing.two,
+  },
+  sectionHeaderLabel: {
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+    fontWeight: '700',
   },
 });
