@@ -37,23 +37,25 @@ export function findRouteMatches(
   for (const route of routes) {
     if (!route.polyline || route.polyline.length < 2) continue;
     const cum = cumulativeDistances(route.polyline);
-    const total = cum[cum.length - 1];
 
     const board = nearestPointWithArc(origin, route.polyline, cum);
     const exit = nearestPointWithArc(destination, route.polyline, cum);
     if (!board || !exit) continue;
 
     // Distance the user actually rides on the bus.
-    //   - Loop routes: the combi only goes one way, so we use the forward
-    //     arc with wraparound.
-    //   - Linear routes: the combi bounces (ida + vuelta on the SAME line),
-    //     so both directions are valid; the magnitude of the arc difference
-    //     is what the user travels regardless of which leg picks them up.
+    //   - Loop routes: one-way, start → end. The combi does NOT serve
+    //     trips where the exit is upstream of the board point, even if
+    //     the polyline ends near where it began — once the bus reaches
+    //     the terminus it dead-heads back without passengers and starts
+    //     a new run, so wraparound would mean waiting a whole cycle.
+    //   - Linear routes: bidirectional (ida + vuelta on the SAME line),
+    //     so the magnitude of the arc difference is what the user travels
+    //     regardless of which leg picks them up.
     const rawForward = exit.arc - board.arc;
-    const inBus = route.isLoop
-      ? ((rawForward % total) + total) % total
-      : Math.abs(rawForward);
-    if (inBus < 500) continue; // skip when it's quicker to just walk
+    const inBus = route.isLoop ? rawForward : Math.abs(rawForward);
+    // Negative inBus (loop with exit upstream of board) is filtered here
+    // since the threshold rejects anything under 500m anyway.
+    if (inBus < 500) continue;
 
     const walkM = board.distance + exit.distance;
     const walkMin = walkM / WALKING_SPEED_MPS / 60;
