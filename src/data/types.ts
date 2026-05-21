@@ -3,12 +3,6 @@ export type LatLng = {
   longitude: number;
 };
 
-export type Paradero = {
-  id: string;
-  name: string;
-  location: LatLng;
-};
-
 export type Place = {
   id: string;
   name: string;
@@ -18,50 +12,59 @@ export type Place = {
 
 export type CombiRoute = {
   id: string;
+  /** Short identifier shown to the user (e.g. "L-3", "COT-B"). */
   code: string;
   name: string;
   operator: string;
-  /** Visual identification of the bus */
+  /** Body / main color used for marker fills and rendering. */
   colorPrincipal: string;
+  /** Painted stripe color — used for the polyline and bus stripe accent. */
   colorFranja: string;
-  /** Bus fare in Peruvian Soles */
+  /** Rich free-text description of the bus appearance & operator details. */
+  descripcionVisual?: string;
+  /** Bus fare in Peruvian Soles. */
   fare: number;
-  /** Ordered list of stops along the route */
-  paraderos: Paradero[];
   /**
-   * Sparse, road-aligned anchor points used to query Directions API.
-   * Should contain origin + 2–3 corridor anchors + destination, placed
-   * on real avenues so the API returns a clean continuous route.
-   * If omitted, falls back to all paradero locations (may produce
-   * branches when paraderos are off-street or too close together).
+   * Road-following polyline (pre-computed by Directions API and stored
+   * as PostGIS LineString in `rutas.recorrido`). Each point is an actual
+   * coordinate along a real Arequipa street.
    */
-  corridorWaypoints?: LatLng[];
-  /** Polyline for drawing the route on the map */
   polyline: LatLng[];
-  /** Average speed in km/h used for ETA estimates */
+  /** Average speed in km/h used for ETA estimates. */
   avgSpeedKmh: number;
+  /**
+   * True when the route is a closed loop (the combi returns to its
+   * starting terminal via a different street corridor — typical of
+   * most Arequipa combis).
+   */
+  isLoop?: boolean;
 };
 
 export type RouteMatch = {
   route: CombiRoute;
-  /** Closest paradero to the user origin */
-  boardStop: Paradero;
-  /** Closest paradero to the destination */
-  exitStop: Paradero;
-  /** Walking distance from origin to board stop in meters */
+  /**
+   * Closest point on the route polyline to the user's origin.
+   * This is the "paradero virtual" — combis in Arequipa stop wherever
+   * you flag them along the route, so any point along the polyline is
+   * a viable boarding spot.
+   */
+  boardPoint: LatLng;
+  /** Closest point on the route polyline to the user's destination. */
+  exitPoint: LatLng;
+  /** Walking distance from origin to boardPoint in meters. */
   walkToBoardM: number;
-  /** Walking distance from exit stop to destination in meters */
+  /** Walking distance from exitPoint to destination in meters. */
   walkFromExitM: number;
-  /** In-bus distance from board to exit in meters */
+  /** In-bus distance from board to exit along the polyline, in meters. */
   inBusDistanceM: number;
-  /** Total estimated time in minutes */
+  /** Total estimated time in minutes. */
   totalEtaMin: number;
-  /** Walking time in minutes (origin->board + exit->destination) */
+  /** Walking time in minutes (origin->board + exit->destination). */
   walkMin: number;
-  /** Bus travel time in minutes */
+  /** Bus travel time in minutes. */
   busMin: number;
-  /** Waiting time at the stop in minutes */
+  /** Waiting time at the stop in minutes. */
   waitMin: number;
-  /** Quality score, higher is better */
+  /** Quality score, higher is better. */
   score: number;
 };

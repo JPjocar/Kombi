@@ -14,6 +14,7 @@
  *   removeMarker { id }
  *   animateMarker { id, to, durationMs }
  *   setMarkerPosition { id, location }     // instant snap, cancels animation
+ *   setPadding { top, right, bottom, left } // visible-area inset used by fit/setView
  *   setPolyline { points, color }
  *   setInteractive { enabled }
  *   setCenterPin { visible, color, label }
@@ -116,6 +117,13 @@ export function buildMapHtml(opts: {
       var polylineLayer = null;
       var userMarker = null;
       var animations = {};
+      /**
+       * Visible-area inset, kept in sync with the on-screen UI chrome
+       * (top bar height, bottom-sheet current height, side margins).
+       * fitTo/setView use it so the "center" the user perceives stays
+       * inside the un-occluded portion of the map.
+       */
+      var currentPadding = { top: 80, right: 40, bottom: 80, left: 40 };
 
       function svgUrl(svg) { return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg); }
 
@@ -164,24 +172,50 @@ export function buildMapHtml(opts: {
           '</g></svg>';
       }
 
+      function _lum(hex) {
+        var c = hex.replace('#', '');
+        var r = parseInt(c.substring(0, 2), 16);
+        var g = parseInt(c.substring(2, 4), 16);
+        var b = parseInt(c.substring(4, 6), 16);
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      }
+      function _contrast(hex) { return _lum(hex) > 0.6 ? '#0F1623' : '#FFFFFF'; }
+
       function terminusSvg(color, endpoint) {
-        // 56x68: circular badge + label tag underneath, all in the route color.
-        var label = endpoint === 'start' ? 'INICIO' : 'FINAL';
-        var labelW = endpoint === 'start' ? 36 : 32;
+        // 56x68: circular badge + label tag underneath. Text & glyph use a
+        // contrasting color so light franjas (e.g. white) remain readable.
+        // Three endpoint variants:
+        //   start → INICIO + play-arrow glyph
+        //   end   → FINAL + stop-square glyph
+        //   loop  → TERMINAL + circular-arrow glyph (closed-loop route)
+        var label = endpoint === 'start' ? 'INICIO'
+                  : endpoint === 'loop' ? 'TERMINAL'
+                  : 'FINAL';
+        var labelW = endpoint === 'loop' ? 48 : endpoint === 'start' ? 36 : 32;
         var labelX = 28 - labelW / 2;
-        // Inner glyph: play-arrow for start, stop-square for end.
-        var glyph = endpoint === 'start'
-          ? '<polygon points="22,16 36,24 22,32" fill="#fff"/>'
-          : '<rect x="20" y="16" width="16" height="16" rx="2" fill="#fff"/>';
+        var fg = _contrast(color);
+        var needsStroke = _lum(color) > 0.85;
+        var circleStroke = needsStroke ? ' stroke="' + fg + '" stroke-width="1.2"' : '';
+        var rectStroke = needsStroke ? ' stroke="' + fg + '" stroke-width="0.9"' : '';
+        var glyph;
+        if (endpoint === 'start') {
+          glyph = '<polygon points="22,16 36,24 22,32" fill="' + fg + '"/>';
+        } else if (endpoint === 'loop') {
+          // Circular arrow: a 3/4 arc with an arrowhead, conveying "loop"
+          glyph = '<path d="M28 14 a10 10 0 1 0 10 10" fill="none" stroke="' + fg + '" stroke-width="2.4" stroke-linecap="round"/>' +
+                  '<polygon points="36,18 41,21 36,26" fill="' + fg + '"/>';
+        } else {
+          glyph = '<rect x="20" y="16" width="16" height="16" rx="2" fill="' + fg + '"/>';
+        }
         return '<svg xmlns="http://www.w3.org/2000/svg" width="56" height="68" viewBox="0 0 56 68">' +
           '<defs><filter id="t" x="-50%" y="-50%" width="200%" height="200%">' +
             '<feDropShadow dx="0" dy="3" stdDeviation="3" flood-opacity="0.3"/></filter></defs>' +
           '<g filter="url(#t)">' +
             '<circle cx="28" cy="24" r="22" fill="#fff"/>' +
-            '<circle cx="28" cy="24" r="18" fill="' + color + '"/>' +
+            '<circle cx="28" cy="24" r="18" fill="' + color + '"' + circleStroke + '/>' +
             glyph +
-            '<rect x="' + labelX + '" y="48" width="' + labelW + '" height="16" rx="3" fill="' + color + '"/>' +
-            '<text x="28" y="59.5" text-anchor="middle" font-family="Arial,sans-serif" font-weight="800" font-size="9" fill="#fff" letter-spacing="0.5">' + label + '</text>' +
+            '<rect x="' + labelX + '" y="48" width="' + labelW + '" height="16" rx="3" fill="' + color + '"' + rectStroke + '/>' +
+            '<text x="28" y="59.5" text-anchor="middle" font-family="Arial,sans-serif" font-weight="800" font-size="9" fill="' + fg + '" letter-spacing="0.5">' + label + '</text>' +
           '</g></svg>';
       }
 
@@ -204,7 +238,10 @@ export function buildMapHtml(opts: {
                    scaledSize: new google.maps.Size(64, 48), anchor: new google.maps.Point(32, 38) };
         }
         if (m.type === 'terminus') {
-          return { url: svgUrl(terminusSvg(m.color || '#1F2A44', m.endpoint === 'start' ? 'start' : 'end')),
+          var ep = m.endpoint === 'start' ? 'start'
+                 : m.endpoint === 'loop' ? 'loop'
+                 : 'end';
+          return { url: svgUrl(terminusSvg(m.color || '#1F2A44', ep)),
                    scaledSize: new google.maps.Size(56, 68), anchor: new google.maps.Point(28, 24) };
         }
         return null;
@@ -302,17 +339,58 @@ export function buildMapHtml(opts: {
         animations[id] = requestAnimationFrame(tick);
       }
 
+      function resolvePadding(padding) {
+        if (Array.isArray(padding) && padding.length >= 2) {
+          return { top: padding[0], bottom: padding[0], left: padding[1], right: padding[1] };
+        }
+        if (padding && typeof padding === 'object') {
+          return {
+            top: padding.top != null ? padding.top : currentPadding.top,
+            bottom: padding.bottom != null ? padding.bottom : currentPadding.bottom,
+            left: padding.left != null ? padding.left : currentPadding.left,
+            right: padding.right != null ? padding.right : currentPadding.right,
+          };
+        }
+        return currentPadding;
+      }
+
       function fitTo(points, padding) {
         if (!points || !points.length) return;
         var bounds = new google.maps.LatLngBounds();
         points.forEach(function(p) { bounds.extend({ lat: p.latitude, lng: p.longitude }); });
-        var pad = padding || [80, 80];
-        map.fitBounds(bounds, { top: pad[0], bottom: pad[0], left: pad[1], right: pad[1] });
+        map.fitBounds(bounds, resolvePadding(padding));
       }
 
       function setView(center, zoom) {
-        map.panTo({ lat: center.latitude, lng: center.longitude });
         if (zoom != null) map.setZoom(zoom);
+        var offX = (currentPadding.left - currentPadding.right) / 2;
+        var offY = (currentPadding.top - currentPadding.bottom) / 2;
+        var proj = map.getProjection();
+        if (proj && (offX !== 0 || offY !== 0)) {
+          // Single-shot center compute: place the GEOGRAPHIC center so the
+          // target lands at the visual center on screen. In world coords
+          // (256x256 tile space) pixels scale by 2^zoom.
+          var scale = Math.pow(2, map.getZoom());
+          var targetWorld = proj.fromLatLngToPoint(
+            new google.maps.LatLng(center.latitude, center.longitude)
+          );
+          var geomCenterWorld = new google.maps.Point(
+            targetWorld.x - offX / scale,
+            targetWorld.y - offY / scale
+          );
+          map.panTo(proj.fromPointToLatLng(geomCenterWorld));
+        } else {
+          map.panTo({ lat: center.latitude, lng: center.longitude });
+        }
+      }
+
+      function setPadding(p) {
+        currentPadding = {
+          top: (p && p.top != null) ? p.top : currentPadding.top,
+          right: (p && p.right != null) ? p.right : currentPadding.right,
+          bottom: (p && p.bottom != null) ? p.bottom : currentPadding.bottom,
+          left: (p && p.left != null) ? p.left : currentPadding.left,
+        };
       }
 
       function setInteractive(enabled) {
@@ -391,8 +469,17 @@ export function buildMapHtml(opts: {
         map.addListener('click', function(e) {
           post({ type: 'press', latitude: e.latLng.lat(), longitude: e.latLng.lng() });
         });
+
+        // Defer the ready signal until the first idle event: by then
+        // projection() is available, tiles have loaded and the map has
+        // real dimensions, so queued fitTo / setView calls land correctly.
+        var readyPosted = false;
         map.addListener('idle', function() {
           var c = map.getCenter();
+          if (!readyPosted) {
+            readyPosted = true;
+            post({ type: 'ready' });
+          }
           post({ type: 'idle', latitude: c.lat(), longitude: c.lng(), zoom: map.getZoom() });
         });
 
@@ -409,6 +496,7 @@ export function buildMapHtml(opts: {
               case 'setPolyline': return setPolyline(data.points, data.color);
               case 'animateMarker': return animateMarker(data.id, data.to, data.durationMs);
               case 'setMarkerPosition': return setMarkerPosition(data.id, data.location);
+              case 'setPadding': return setPadding(data.padding);
               case 'setInteractive': return setInteractive(data.enabled);
               case 'setCenterPin': return setCenterPin(data.visible, data.color, data.label);
               case 'computeDirections': return computeDirections(data.requestId, data.waypoints);
@@ -416,7 +504,8 @@ export function buildMapHtml(opts: {
           } catch (err) {}
         };
 
-        post({ type: 'ready' });
+        // ready will be posted from the first idle listener above so the
+        // queue only drains once the map projection is available.
       }
 
       window.__kombiInit = init;

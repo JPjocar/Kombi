@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -12,15 +12,28 @@ import { Brand, Radius, Shadows, Spacing } from '@/constants/theme';
 import type { LatLng } from '@/data/types';
 import { useTheme } from '@/hooks/use-theme';
 import { useTripStore } from '@/state/trip-store';
-import { fetchRoutePath, getCachedPath } from '@/utils/directions-cache';
 import { cumulativeDistances, formatMeters, lerpLatLng } from '@/utils/geo';
+import { pickRouteAccentColor } from '@/utils/route-colors';
 
 const TICK_MS = 1500;
 const NUM_BUSES = 3;
 
+/**
+ * Buses move along a "virtual cycle":
+ *   - Loop routes: cycle length = total polyline length. When a bus
+ *     completes the cycle it teleports from the end back to the start.
+ *   - Linear routes: cycle length = 2 × total. The forward leg
+ *     [0, total] maps 1:1 to the polyline; the backward leg [total, 2×total]
+ *     maps to (2×total − cycleDistance), so the bus visually bounces
+ *     end ↔ start without any teleport.
+ *
+ * Spreading buses evenly across this cycle keeps the arrival-at-stop
+ * interval constant in both modes.
+ */
+
 type BusState = {
-  /** Distance traveled along the route polyline, in meters. */
-  distanceM: number;
+  /** Distance traveled along the virtual cycle, in meters. */
+  cycleDistanceM: number;
   lastPos: LatLng;
 };
 
@@ -35,41 +48,42 @@ export default function TrackingScreen() {
   const match = useTripStore((s) => s.selectedMatch);
 
   const [mapReady, setMapReady] = useState(false);
-  const [routePath, setRoutePath] = useState<LatLng[] | null>(() =>
-    match ? getCachedPath(match.route.id) : null,
-  );
 
-  // Fetch road-following path via HTTP Directions API. Cache is module-level
-  // and was pre-warmed in the Home screen, so this is usually a cache hit.
+  const trackingSnaps = [140, 340];
+  const [sheetIndex, setSheetIndex] = useState(1);
+  const currentSheetHeight = trackingSnaps[sheetIndex] ?? trackingSnaps[trackingSnaps.length - 1];
+
+  // Sync padding with the bottom sheet so origin/destination/board point
+  // stay framed above the sheet, not behind it.
   useEffect(() => {
-    if (!match) return;
-    if (routePath && routePath.length > 1) return;
-    let cancelled = false;
-    (async () => {
-      const path = await fetchRoutePath(match.route);
-      if (cancelled) return;
-      setRoutePath(path && path.length > 1 ? path : match.route.polyline);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [match, routePath]);
+    mapRef.current?.setMapPadding({
+      top: insets.top + 110,
+      bottom: currentSheetHeight + insets.bottom + Spacing.three,
+      left: 40,
+      right: 40,
+    });
+  }, [currentSheetHeight, insets.top, insets.bottom]);
 
-  /** Effective polyline used for both display and bus simulation. */
-  const polyline = routePath ?? match?.route.polyline ?? null;
+  /**
+   * Polyline comes straight from the route (pre-computed road-following
+   * geometry stored in Supabase as a PostGIS LineString). No runtime
+   * Directions API calls needed.
+   */
+  const polyline = match?.route.polyline ?? null;
 
-  // Pre-compute cumulative distances for the polyline so the simulation
-  // can place buses at exact metre offsets.
+  // Pre-compute cumulative distances + the arc distance of the user's
+  // board point along the polyline. The board point itself is already
+  // computed in route-matching (closest point on the polyline to origin).
   const polyMeta = useMemo(() => {
     if (!polyline || polyline.length < 2 || !match) return null;
     const cum = cumulativeDistances(polyline);
     const total = cum[cum.length - 1];
-    // Index along polyline closest to boardStop (where the user gets on).
+    // Find the polyline index closest to the board point.
     let boardIdx = 0;
     let best = Number.POSITIVE_INFINITY;
     for (let i = 0; i < polyline.length; i += 1) {
-      const dLat = polyline[i].latitude - match.boardStop.location.latitude;
-      const dLng = polyline[i].longitude - match.boardStop.location.longitude;
+      const dLat = polyline[i].latitude - match.boardPoint.latitude;
+      const dLng = polyline[i].longitude - match.boardPoint.longitude;
       const d = dLat * dLat + dLng * dLng;
       if (d < best) {
         best = d;
@@ -98,99 +112,120 @@ export default function TrackingScreen() {
   );
 
   const speedMps = match ? (match.route.avgSpeedKmh * 1000) / 3600 : 0;
+  const isLoop = match?.route.isLoop ?? true;
+  const cycleLength = polyMeta ? (isLoop ? polyMeta.total : 2 * polyMeta.total) : 0;
 
-  // The 3 buses live in component state so they re-render on every tick
-  // (we render them via the declarative `markers` prop so the diff layer
-  // upserts them on the WebView — no flicker, no wiping).
+  /**
+   * Translates a position on the virtual cycle into a real lat/lng on
+   * the polyline. Linear routes "fold" the second half of the cycle
+   * back onto the polyline (bounce).
+   */
+  const positionFromCycle = useCallback(
+    (cycleDist: number): LatLng => {
+      if (!polyline || !polyMeta) return { latitude: 0, longitude: 0 };
+      if (isLoop) return pointAtDistance(cycleDist);
+      const actual =
+        cycleDist <= polyMeta.total
+          ? cycleDist
+          : 2 * polyMeta.total - cycleDist;
+      return pointAtDistance(actual);
+    },
+    [polyline, polyMeta, isLoop, pointAtDistance],
+  );
+
   const [buses, setBuses] = useState<BusState[]>([]);
 
-  // Initialize 3 buses spread EVENLY across the whole route so we always
-  // see combis covering the line end-to-end.
+  // Spawn N buses evenly distributed on the virtual cycle. Equal spacing
+  // is preserved over time because every bus advances at the same speed.
   useEffect(() => {
-    if (!polyMeta || !polyline) {
+    if (!polyMeta || !polyline || cycleLength === 0) {
       setBuses([]);
       return;
     }
-    const { total } = polyMeta;
     const initial: BusState[] = Array.from({ length: NUM_BUSES }, (_, i) => {
-      // Place buses at 1/4, 2/4, 3/4 of the route — staggered but all
-      // somewhere along the line, not pinned to the user's stop.
-      const d = (total * (i + 1)) / (NUM_BUSES + 1);
-      return { distanceM: d, lastPos: pointAtDistance(d) };
+      const cd = (cycleLength * (i + 1)) / (NUM_BUSES + 1);
+      return { cycleDistanceM: cd, lastPos: positionFromCycle(cd) };
     });
     setBuses(initial);
-  }, [polyMeta, polyline, pointAtDistance]);
+  }, [polyMeta, polyline, cycleLength, positionFromCycle]);
 
-  // Animation tick: every bus moves forward along the route. When it
-  // reaches the end of the line it wraps around to the start of the line
-  // (true terminus → terminus loop, the way a real combi line works).
-  // The wraparound is an instant snap (`setMarkerPosition`) so the marker
-  // doesn't streak across the map.
+  // Animation tick. For linear routes the position changes smoothly across
+  // the cycle boundary (end → end → still at end, just reverses), so we
+  // animate normally. For loop routes the cycle wrap is a teleport from
+  // end-of-polyline back to start, so we snap with setMarkerPosition.
   useEffect(() => {
-    if (!polyMeta || !polyline || speedMps === 0) return;
+    if (!polyMeta || !polyline || speedMps === 0 || cycleLength === 0) return;
     const id = setInterval(() => {
       const dtSec = TICK_MS / 1000;
-      const { total } = polyMeta;
       setBuses((prev) =>
         prev.map((b, i) => {
-          let next = b.distanceM + speedMps * dtSec;
-          let wrapped = false;
-          if (next >= total) {
-            next = next - total;
-            wrapped = true;
+          let next = b.cycleDistanceM + speedMps * dtSec;
+          let wrappedCircular = false;
+          if (next >= cycleLength) {
+            next -= cycleLength;
+            wrappedCircular = isLoop;
           }
-          const pos = pointAtDistance(next);
-          if (wrapped) {
+          const pos = positionFromCycle(next);
+          if (wrappedCircular) {
             mapRef.current?.setMarkerPosition(`bus-${i}`, pos);
           } else {
             mapRef.current?.animateMarker(`bus-${i}`, pos, TICK_MS);
           }
-          return { distanceM: next, lastPos: pos };
+          return { cycleDistanceM: next, lastPos: pos };
         }),
       );
     }, TICK_MS);
     return () => clearInterval(id);
-  }, [polyMeta, polyline, pointAtDistance, speedMps]);
+  }, [polyMeta, polyline, cycleLength, isLoop, positionFromCycle, speedMps]);
 
-  // Markers — terminus + origin, destination, board/exit stops, and live buses.
-  // Buses are part of the declarative set so the diffing layer keeps them.
+  // Markers — terminus + origin, destination, dynamic board/exit, live buses.
   const markers = useMemo<KombiMarker[]>(() => {
     if (!match || !origin || !destination) return [];
-    const stops = match.route.paraderos;
+    const poly = match.route.polyline;
     const out: KombiMarker[] = [
       { id: 'origin', location: origin.location, type: 'origin', color: Brand.accent },
       { id: 'destination', location: destination.location, type: 'destination', color: Brand.primary },
       {
-        id: 'boardStop',
-        location: match.boardStop.location,
+        id: 'boardPoint',
+        location: match.boardPoint,
         type: 'stop',
         color: match.route.colorFranja,
         active: true,
       },
       {
-        id: 'exitStop',
-        location: match.exitStop.location,
+        id: 'exitPoint',
+        location: match.exitPoint,
         type: 'stop',
         color: match.route.colorFranja,
         active: true,
       },
     ];
-    if (stops.length > 0) {
-      out.push({
-        id: 'terminus-start',
-        location: stops[0].location,
-        type: 'terminus',
-        endpoint: 'start',
-        color: match.route.colorFranja,
-      });
-      if (stops.length > 1) {
+    if (poly.length > 0) {
+      if (match.route.isLoop) {
         out.push({
-          id: 'terminus-end',
-          location: stops[stops.length - 1].location,
+          id: 'terminus-loop',
+          location: poly[0],
           type: 'terminus',
-          endpoint: 'end',
+          endpoint: 'loop',
           color: match.route.colorFranja,
         });
+      } else {
+        out.push({
+          id: 'terminus-start',
+          location: poly[0],
+          type: 'terminus',
+          endpoint: 'start',
+          color: match.route.colorFranja,
+        });
+        if (poly.length > 1) {
+          out.push({
+            id: 'terminus-end',
+            location: poly[poly.length - 1],
+            type: 'terminus',
+            endpoint: 'end',
+            color: match.route.colorFranja,
+          });
+        }
       }
     }
     buses.forEach((b, i) => {
@@ -207,50 +242,59 @@ export default function TrackingScreen() {
     return out;
   }, [match, origin, destination, buses]);
 
-  // Initial map framing once both the path AND ready signal land.
   const fitMap = useCallback(() => {
     if (!mapRef.current || !match) return;
     const pts: LatLng[] = [
-      match.boardStop.location,
-      match.exitStop.location,
+      match.boardPoint,
+      match.exitPoint,
       ...(origin ? [origin.location] : []),
       ...(destination ? [destination.location] : []),
       ...buses.map((b) => b.lastPos),
     ];
-    mapRef.current.fitTo(pts, [140, 80]);
+    mapRef.current.fitTo(pts);
   }, [match, origin, destination, buses]);
 
   useEffect(() => {
     if (!mapReady) return;
-    // Defer one tick so the polyline + buses have a chance to draw first.
     const t = setTimeout(fitMap, 80);
     return () => clearTimeout(t);
-    // Only frame on ready / first valid set of buses — not on every tick.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mapReady, polyMeta?.boardIdx, buses.length === NUM_BUSES]);
+  }, [mapReady, polyMeta?.boardIdx, buses.length === NUM_BUSES, currentSheetHeight]);
 
-  // ETAs and stats. A bus past the user's stop won't pick them up — it
-  // would have to complete the loop and come back, so its ETA is computed
-  // with wraparound: distance forward to boardDist, allowing the route
-  // length to be added once when the bus is downstream of the user.
+  // ETAs based on the bus's cycle position. We compute time until the bus
+  // next reaches a cycle position that corresponds to the user's board
+  // point on the polyline:
+  //   - Loop: one cycle position per cycle (the forward pass).
+  //   - Linear: two cycle positions per cycle — forward at `boardDist`
+  //     AND backward at `2*total − boardDist` (same physical place).
+  // Taking the minimum delta is the next visit regardless of direction.
   const etas = useMemo(() => {
-    if (!polyMeta || speedMps === 0) return [] as number[];
+    if (!polyMeta || speedMps === 0 || cycleLength === 0) return [] as number[];
     const { boardDist, total } = polyMeta;
+    const targets = isLoop
+      ? [boardDist]
+      : [boardDist, 2 * total - boardDist];
     return buses.map((b) => {
-      const forward = (boardDist - b.distanceM + total) % total;
-      return forward / speedMps;
+      let bestDelta = Number.POSITIVE_INFINITY;
+      for (const t of targets) {
+        const delta = ((t - b.cycleDistanceM + cycleLength) % cycleLength);
+        if (delta < bestDelta) bestDelta = delta;
+      }
+      return bestDelta / speedMps;
     });
-  }, [buses, polyMeta, speedMps]);
+  }, [buses, polyMeta, speedMps, isLoop, cycleLength]);
 
   const nextEta = etas.length ? Math.min(...etas) : 0;
   const avgEta = etas.length ? etas.reduce((a, b) => a + b, 0) / etas.length : 0;
 
-  // Progress bar measures how close the *next* incoming bus is. We use
-  // the route's natural inter-bus interval (total / NUM_BUSES / speed)
-  // as the denominator so 0% = next bus just spawned, 100% = next bus
-  // about to arrive.
+  // Expected interval between consecutive arrivals at the user's stop.
+  // For loops, N buses each visit the stop once per cycle. For linear
+  // routes they visit twice (ida + vuelta), so the visit rate doubles —
+  // dividing by 2*NUM_BUSES yields the same gap a real bouncing line
+  // would have for the same total length and fleet size.
+  const visitsPerCycle = isLoop ? NUM_BUSES : NUM_BUSES * 2;
   const interval =
-    polyMeta && speedMps > 0 ? polyMeta.total / NUM_BUSES / speedMps : 0;
+    cycleLength > 0 && speedMps > 0 ? cycleLength / visitsPerCycle / speedMps : 0;
   const progress = interval > 0 ? 1 - Math.min(1, nextEta / interval) : 0;
   const progressShared = useSharedValue(0);
   useEffect(() => {
@@ -284,7 +328,6 @@ export default function TrackingScreen() {
     const s = Math.round(sec % 60);
     return `${m}:${s.toString().padStart(2, '0')}`;
   };
-  const loadingPath = !routePath;
 
   return (
     <View style={[styles.root, { backgroundColor: theme.background }]}>
@@ -293,7 +336,7 @@ export default function TrackingScreen() {
         userLocation={userLocation}
         markers={markers}
         polyline={polyline}
-        polylineColor={match.route.colorFranja}
+        polylineColor={pickRouteAccentColor(match.route)}
         interactive
         onReady={() => setMapReady(true)}
         style={StyleSheet.absoluteFill}
@@ -330,18 +373,10 @@ export default function TrackingScreen() {
         </View>
       </SafeAreaView>
 
-      {loadingPath && (
-        <View style={[styles.routeLoading, { backgroundColor: theme.surface }, Shadows.floating]}>
-          <ActivityIndicator color={Brand.primary} size="small" />
-          <ThemedText type="small" themeColor="textSecondary">
-            Cargando ruta por las calles...
-          </ThemedText>
-        </View>
-      )}
-
       <BottomSheet
-        snapPoints={[140, 340]}
+        snapPoints={trackingSnaps}
         initialIndex={1}
+        onSnapChange={setSheetIndex}
         bottomInset={insets.bottom + Spacing.three}>
         <View style={{ paddingHorizontal: Spacing.four, flex: 1 }}>
           <View style={styles.etaRow}>
@@ -357,7 +392,7 @@ export default function TrackingScreen() {
                 </ThemedText>
               )}
               <ThemedText type="small" themeColor="textSecondary">
-                Paradero {match.boardStop.name}
+                A {formatMeters(match.walkToBoardM)} caminando del recorrido
               </ThemedText>
             </View>
             <View style={styles.statsCol}>
@@ -379,7 +414,7 @@ export default function TrackingScreen() {
               <ThemedText style={{ fontWeight: '700' }}>{match.route.code}</ThemedText>.
             </Tip>
             <Tip color={Brand.warning}>
-              Bájate en <ThemedText style={{ fontWeight: '700' }}>{match.exitStop.name}</ThemedText> y camina {formatMeters(match.walkFromExitM)}.
+              Bájate cuando la combi pase cerca de tu destino — quedarás a {formatMeters(match.walkFromExitM)} caminando.
             </Tip>
             <Tip color={Brand.secondary}>
               Estamos siguiendo {NUM_BUSES} combis en vivo de esta ruta.
@@ -475,17 +510,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.two,
     paddingVertical: Spacing.two,
     borderRadius: Radius.md,
-  },
-  routeLoading: {
-    position: 'absolute',
-    top: 110,
-    alignSelf: 'center',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two,
-    paddingHorizontal: Spacing.three,
-    paddingVertical: Spacing.two,
-    borderRadius: Radius.pill,
   },
   etaRow: {
     flexDirection: 'row',

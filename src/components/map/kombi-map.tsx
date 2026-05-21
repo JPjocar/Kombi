@@ -26,8 +26,13 @@ export type KombiMarker = {
   label?: string;
   labelColor?: string;
   active?: boolean;
-  /** For terminus markers — 'start' or 'end' of the combi line. */
-  endpoint?: 'start' | 'end';
+  /**
+   * For terminus markers:
+   *   start → INICIO (start of a linear route)
+   *   end   → FINAL (end of a linear route)
+   *   loop  → TERMINAL (single start/end of a closed-loop route)
+   */
+  endpoint?: 'start' | 'end' | 'loop';
 };
 
 export type CenterPinConfig = {
@@ -37,8 +42,15 @@ export type CenterPinConfig = {
   label?: string;
 };
 
+export type MapPadding = {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+};
+
 export type KombiMapHandle = {
-  fitTo: (points: LatLng[], padding?: [number, number]) => void;
+  fitTo: (points: LatLng[], padding?: [number, number] | MapPadding) => void;
   setView: (center: LatLng, zoom?: number) => void;
   animateMarker: (id: string, to: LatLng, durationMs: number) => void;
   /** Instant snap to a new location — cancels any pending animation. */
@@ -46,6 +58,13 @@ export type KombiMapHandle = {
   upsertMarker: (marker: KombiMarker) => void;
   removeMarker: (id: string) => void;
   setCenterPin: (config: CenterPinConfig) => void;
+  /**
+   * Sets the visible-area inset used by `fitTo` / `setView` so the map's
+   * effective center is computed against the un-occluded region.
+   * Call this whenever UI chrome over the map changes height (sheet drag,
+   * banners appearing, etc.).
+   */
+  setMapPadding: (padding: MapPadding) => void;
   fetchDirections: (waypoints: LatLng[]) => Promise<LatLng[] | null>;
 };
 
@@ -165,6 +184,9 @@ export const KombiMap = forwardRef<KombiMapHandle, KombiMapProps>(function Kombi
       },
       setMarkerPosition(id, location) {
         post({ type: 'setMarkerPosition', id, location });
+      },
+      setMapPadding(padding) {
+        post({ type: 'setPadding', padding });
       },
       upsertMarker(marker) {
         // Mark this id as imperatively-managed so the diff effect leaves it alone.

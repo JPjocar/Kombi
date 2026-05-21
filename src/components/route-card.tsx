@@ -61,18 +61,18 @@ export function RouteCard({ match, selected, onPress }: RouteCardProps) {
       <View style={styles.timelineRow}>
         <Step
           icon="🚶"
-          title="Camina"
-          detail={`${formatMeters(match.walkToBoardM)} hasta ${match.boardStop.name}`}
+          title="Camina al recorrido"
+          detail={`${formatMeters(match.walkToBoardM)} hasta el punto más cercano`}
         />
         <Step
           icon="🚐"
           title={`Sube al ${route.code}`}
-          detail={`${formatMinutes(match.busMin)} · ${formatMeters(match.inBusDistanceM)}`}
+          detail={`${formatMinutes(match.busMin)} a bordo · ${formatMeters(match.inBusDistanceM)}`}
         />
         <Step
           icon="📍"
-          title="Baja en"
-          detail={`${match.exitStop.name} · ${formatMeters(match.walkFromExitM)} a pie`}
+          title="Bájate cerca de tu destino"
+          detail={`${formatMeters(match.walkFromExitM)} a pie hasta llegar`}
         />
       </View>
 
@@ -87,6 +87,17 @@ export function RouteCard({ match, selected, onPress }: RouteCardProps) {
             Caminata total {formatMeters(match.walkToBoardM + match.walkFromExitM)}
           </ThemedText>
         </View>
+        {route.isLoop && (
+          <View
+            style={[
+              styles.tag,
+              { backgroundColor: theme.backgroundElement, flexDirection: 'row', alignItems: 'center', gap: 4 },
+            ]}>
+            <ThemedText type="small" style={{ fontWeight: '700' }}>
+              ↻ Ruta circular
+            </ThemedText>
+          </View>
+        )}
       </View>
     </Pressable>
   );

@@ -8,10 +8,11 @@ import { KombiMap, type KombiMapHandle, type KombiMarker } from '@/components/ma
 import { RouteCard } from '@/components/route-card';
 import { ThemedText } from '@/components/themed-text';
 import { Brand, Radius, Shadows, Spacing } from '@/constants/theme';
-import type { LatLng, RouteMatch } from '@/data/types';
+import { getCachedRoutes, loadAllRoutes } from '@/data/routes-repository';
+import type { CombiRoute, LatLng, RouteMatch } from '@/data/types';
 import { useTheme } from '@/hooks/use-theme';
 import { tripStore, useTripStore } from '@/state/trip-store';
-import { fetchRoutePath, getCachedPath } from '@/utils/directions-cache';
+import { pickRouteAccentColor } from '@/utils/route-colors';
 import { findRouteMatches } from '@/utils/route-matching';
 
 export default function RouteOptionsScreen() {
@@ -23,24 +24,38 @@ export default function RouteOptionsScreen() {
   const destination = useTripStore((s) => s.destination);
   const userLocation = useTripStore((s) => s.userLocation);
 
-  const matches = useMemo<RouteMatch[]>(() => {
-    if (!origin || !destination) return [];
-    return findRouteMatches(origin.location, destination.location);
-  }, [origin, destination]);
+  const [routes, setRoutes] = useState<CombiRoute[]>(() => getCachedRoutes() ?? []);
+  const [loadingRoutes, setLoadingRoutes] = useState(routes.length === 0);
 
-  const [selectedId, setSelectedId] = useState<string | null>(matches[0]?.route.id ?? null);
+  // Load routes from Supabase on mount (cache-aware).
+  useEffect(() => {
+    if (routes.length > 0) return;
+    let cancelled = false;
+    (async () => {
+      const data = await loadAllRoutes();
+      if (cancelled) return;
+      setRoutes(data);
+      setLoadingRoutes(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [routes.length]);
+
+  const matches = useMemo<RouteMatch[]>(() => {
+    if (!origin || !destination || routes.length === 0) return [];
+    return findRouteMatches(origin.location, destination.location, { routes });
+  }, [origin, destination, routes]);
+
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [mapReady, setMapReady] = useState(false);
-  const [routePaths, setRoutePaths] = useState<Record<string, LatLng[]>>(() => {
-    const seed: Record<string, LatLng[]> = {};
-    for (const m of matches) {
-      const cached = getCachedPath(m.route.id);
-      if (cached) seed[m.route.id] = cached;
-    }
-    return seed;
-  });
+  const sheetSnaps = [110, 360, 560];
+  const [sheetIndex, setSheetIndex] = useState(1);
+  const currentSheetHeight = sheetSnaps[sheetIndex] ?? sheetSnaps[sheetSnaps.length - 1];
 
   useEffect(() => {
-    if (matches.length && !matches.find((m) => m.route.id === selectedId)) {
+    if (!matches.length) return;
+    if (!selectedId || !matches.find((m) => m.route.id === selectedId)) {
       setSelectedId(matches[0].route.id);
     }
   }, [matches, selectedId]);
@@ -50,29 +65,7 @@ export default function RouteOptionsScreen() {
     [matches, selectedId],
   );
 
-  // Fetch road-following paths for every visible route via the Directions API.
-  // The cache is module-level; Home screen also pre-warms it on app start.
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      for (const m of matches) {
-        if (routePaths[m.route.id]) continue;
-        const path = await fetchRoutePath(m.route);
-        if (cancelled || !path) continue;
-        setRoutePaths((prev) => ({ ...prev, [m.route.id]: path }));
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [matches, routePaths]);
-
-  const selectedPath = useMemo<LatLng[] | null>(() => {
-    if (!selected) return null;
-    return routePaths[selected.route.id] ?? selected.route.polyline;
-  }, [selected, routePaths]);
-
-  // Markers: origin + destination + route terminus (start/end) + active stops
+  // Markers: origin + destination + route terminus + dynamic board/exit points
   const markers = useMemo<KombiMarker[]>(() => {
     if (!origin || !destination) return [];
     const out: KombiMarker[] = [
@@ -80,56 +73,76 @@ export default function RouteOptionsScreen() {
       { id: 'destination', location: destination.location, type: 'destination', color: Brand.primary },
     ];
     if (selected) {
-      const stops = selected.route.paraderos;
-      if (stops.length > 0) {
-        out.push({
-          id: 'terminus-start',
-          location: stops[0].location,
-          type: 'terminus',
-          endpoint: 'start',
-          color: selected.route.colorFranja,
-        });
-        if (stops.length > 1) {
+      const poly = selected.route.polyline;
+      if (poly.length > 0) {
+        if (selected.route.isLoop) {
           out.push({
-            id: 'terminus-end',
-            location: stops[stops.length - 1].location,
+            id: 'terminus-loop',
+            location: poly[0],
             type: 'terminus',
-            endpoint: 'end',
+            endpoint: 'loop',
             color: selected.route.colorFranja,
           });
+        } else {
+          out.push({
+            id: 'terminus-start',
+            location: poly[0],
+            type: 'terminus',
+            endpoint: 'start',
+            color: selected.route.colorFranja,
+          });
+          if (poly.length > 1) {
+            out.push({
+              id: 'terminus-end',
+              location: poly[poly.length - 1],
+              type: 'terminus',
+              endpoint: 'end',
+              color: selected.route.colorFranja,
+            });
+          }
         }
       }
-      stops.forEach((p) => {
-        const isBoard = p.id === selected.boardStop.id;
-        const isExit = p.id === selected.exitStop.id;
-        if (isBoard || isExit) {
-          out.push({
-            id: `stop-${p.id}`,
-            location: p.location,
-            type: 'stop',
-            color: selected.route.colorFranja,
-            active: true,
-          });
-        }
+      // Dynamic board/exit markers — the "paraderos virtuales" computed
+      // as the closest points on the polyline to the user's origin/destination.
+      out.push({
+        id: 'board-point',
+        location: selected.boardPoint,
+        type: 'stop',
+        color: selected.route.colorFranja,
+        active: true,
+      });
+      out.push({
+        id: 'exit-point',
+        location: selected.exitPoint,
+        type: 'stop',
+        color: selected.route.colorFranja,
+        active: true,
       });
     }
     return out;
   }, [origin, destination, selected]);
 
-  // Fit map tightly to origin + destination + the active polyline.
-  // Runs only after the map is ready so the initial framing always lands.
+  // Keep the map's visible-area inset in sync with the bottom sheet
+  useEffect(() => {
+    mapRef.current?.setMapPadding({
+      top: insets.top + 110,
+      bottom: currentSheetHeight + insets.bottom + Spacing.three,
+      left: 40,
+      right: 40,
+    });
+  }, [currentSheetHeight, insets.top, insets.bottom]);
+
   const fitMap = useCallback(() => {
     if (!mapRef.current || !origin || !destination) return;
     const pts: LatLng[] = [origin.location, destination.location];
-    if (selectedPath && selectedPath.length) pts.push(...selectedPath);
-    else if (selected) pts.push(...selected.route.polyline);
-    mapRef.current.fitTo(pts, [120, 80]);
-  }, [origin, destination, selected, selectedPath]);
+    if (selected) pts.push(...selected.route.polyline);
+    mapRef.current.fitTo(pts);
+  }, [origin, destination, selected]);
 
   useEffect(() => {
     if (!mapReady) return;
     fitMap();
-  }, [mapReady, fitMap]);
+  }, [mapReady, fitMap, currentSheetHeight]);
 
   if (!origin || !destination) {
     return (
@@ -149,17 +162,14 @@ export default function RouteOptionsScreen() {
     );
   }
 
-  const loadingPath = selected && !routePaths[selected.route.id];
-  const sheetSnaps = [110, 360, 560];
-
   return (
     <View style={[styles.root, { backgroundColor: theme.background }]}>
       <KombiMap
         ref={mapRef}
         userLocation={userLocation}
         markers={markers}
-        polyline={selectedPath}
-        polylineColor={selected?.route.colorFranja ?? Brand.primary}
+        polyline={selected?.route.polyline ?? null}
+        polylineColor={selected ? pickRouteAccentColor(selected.route) : Brand.primary}
         onReady={() => setMapReady(true)}
         style={StyleSheet.absoluteFill}
       />
@@ -198,24 +208,18 @@ export default function RouteOptionsScreen() {
         </View>
       </SafeAreaView>
 
-      {loadingPath && (
-        <View style={[styles.routeLoading, { backgroundColor: theme.surface }, Shadows.floating]}>
-          <ActivityIndicator color={Brand.primary} size="small" />
-          <ThemedText type="small" themeColor="textSecondary">
-            Trazando la ruta por las calles...
-          </ThemedText>
-        </View>
-      )}
-
       <BottomSheet
         snapPoints={sheetSnaps}
         initialIndex={1}
+        onSnapChange={setSheetIndex}
         bottomInset={insets.bottom + Spacing.three}>
         <View style={{ paddingHorizontal: Spacing.four, flex: 1 }}>
           <View style={styles.sheetHeader}>
             <View style={{ flex: 1 }}>
               <ThemedText style={{ fontWeight: '800', fontSize: 20 }}>
-                {matches.length} {matches.length === 1 ? 'opción' : 'opciones'}
+                {loadingRoutes
+                  ? 'Cargando rutas...'
+                  : `${matches.length} ${matches.length === 1 ? 'opción' : 'opciones'}`}
               </ThemedText>
               <ThemedText type="small" themeColor="textSecondary">
                 Desliza esta tarjeta hacia abajo para ver la ruta en el mapa
@@ -223,7 +227,11 @@ export default function RouteOptionsScreen() {
             </View>
           </View>
 
-          {matches.length === 0 ? (
+          {loadingRoutes ? (
+            <View style={{ paddingVertical: Spacing.four, alignItems: 'center' }}>
+              <ActivityIndicator color={Brand.primary} />
+            </View>
+          ) : matches.length === 0 ? (
             <View style={{ paddingVertical: Spacing.four, alignItems: 'center' }}>
               <ThemedText type="subtitle" style={{ fontSize: 18, textAlign: 'center' }}>
                 No encontramos combis directas
@@ -300,17 +308,6 @@ const styles = StyleSheet.create({
   summaryRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
   summaryDot: { width: 10, height: 10, borderRadius: 5 },
   summaryConnector: { width: 2, height: 8, marginLeft: 4, marginVertical: 1 },
-  routeLoading: {
-    position: 'absolute',
-    top: 110,
-    alignSelf: 'center',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two,
-    paddingHorizontal: Spacing.three,
-    paddingVertical: Spacing.two,
-    borderRadius: Radius.pill,
-  },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'flex-end',

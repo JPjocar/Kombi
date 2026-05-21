@@ -1,6 +1,6 @@
+import { getCachedRoutes } from '@/data/routes-repository';
 import type { LatLng } from '@/data/types';
 
-import { getAllCachedPaths } from './directions-cache';
 import { snapPointToRoad } from './directions-service';
 import { haversine, nearestPointOnPath } from './geo';
 
@@ -16,14 +16,14 @@ export type SnapResult = {
  * Snaps a point to the closest reachable street.
  *
  * Strategy (in order):
- *   1. Cached combi-route polylines (best — guarantees the snapped point
- *      sits exactly on a road served by at least one combi).
+ *   1. Cached combi-route polylines from Supabase (best — guarantees the
+ *      snapped point sits on a road served by at least one combi).
  *   2. Google Directions API decoy-route trick (any drivable road).
  *   3. Fallback: return the original point unchanged.
  *
- * Threshold: if the closest combi polyline is farther than `maxCombiDistanceM`
- * we skip strategy 1 and go to Directions instead, because snapping the
- * user 800m away from where they actually are would be jarring.
+ * Threshold: if the closest combi polyline is farther than
+ * `maxCombiDistanceM` we skip strategy 1 and go to Directions instead —
+ * snapping the user 800m away from where they actually are would be jarring.
  */
 export async function snapOriginToStreet(
   point: LatLng,
@@ -31,10 +31,10 @@ export async function snapOriginToStreet(
 ): Promise<SnapResult> {
   const maxCombiDistanceM = options.maxCombiDistanceM ?? 350;
 
-  // 1. Closest combi route.
+  // 1. Closest combi route polyline.
   let bestCombi: { point: LatLng; distance: number } | null = null;
-  for (const path of getAllCachedPaths()) {
-    const np = nearestPointOnPath(point, path);
+  for (const route of getCachedRoutes() ?? []) {
+    const np = nearestPointOnPath(point, route.polyline);
     if (np && (!bestCombi || np.distance < bestCombi.distance)) {
       bestCombi = np;
     }

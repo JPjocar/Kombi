@@ -15,7 +15,7 @@ import type { LatLng } from '@/data/types';
 import { buildMapHtml } from './map-html';
 import type { KombiMapHandle, KombiMapProps } from './kombi-map';
 
-export type { KombiMapHandle, KombiMapProps, KombiMarker, CenterPinConfig } from './kombi-map';
+export type { KombiMapHandle, KombiMapProps, KombiMarker, CenterPinConfig, MapPadding } from './kombi-map';
 
 type Resolver = (path: LatLng[] | null) => void;
 
@@ -99,6 +99,9 @@ export const KombiMap = forwardRef<KombiMapHandle, KombiMapProps>(function Kombi
       },
       setMarkerPosition(id, location) {
         post({ type: 'setMarkerPosition', id, location });
+      },
+      setMapPadding(padding) {
+        post({ type: 'setPadding', padding });
       },
       upsertMarker(marker) {
         prevMarkersRef.current.set(marker.id, '__imperative__');

@@ -100,6 +100,54 @@ export function nearestPointOnPath(
   return { point: bestPoint, distance: bestDist };
 }
 
+/**
+ * Like nearestPointOnPath but also returns the *arc distance* of the
+ * projected point along the polyline (cumulative metres from index 0).
+ * Used by the route-matching algorithm to compute in-bus travel distance.
+ *
+ * `cum` must be cumulativeDistances(path). Passed in to avoid recomputing
+ * it when this helper is called multiple times against the same polyline.
+ */
+export function nearestPointWithArc(
+  point: LatLng,
+  path: LatLng[],
+  cum: number[],
+): { point: LatLng; distance: number; arc: number } | null {
+  if (!path || path.length === 0) return null;
+  if (path.length === 1) {
+    return { point: path[0], distance: haversine(point, path[0]), arc: 0 };
+  }
+  let bestPoint = path[0];
+  let bestDist = haversine(point, path[0]);
+  let bestArc = 0;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const a = path[i];
+    const b = path[i + 1];
+    // Inline projection to also capture t (interpolation parameter).
+    const ax = a.longitude;
+    const ay = a.latitude;
+    const bx = b.longitude;
+    const by = b.latitude;
+    const px = point.longitude;
+    const py = point.latitude;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    let t = lenSq === 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / lenSq;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const proj: LatLng = { latitude: ay + t * dy, longitude: ax + t * dx };
+    const d = haversine(point, proj);
+    if (d < bestDist) {
+      bestDist = d;
+      bestPoint = proj;
+      const segLen = cum[i + 1] - cum[i];
+      bestArc = cum[i] + t * segLen;
+    }
+  }
+  return { point: bestPoint, distance: bestDist, arc: bestArc };
+}
+
 export function formatMeters(m: number): string {
   if (m < 1000) return `${Math.round(m)} m`;
   return `${(m / 1000).toFixed(1)} km`;

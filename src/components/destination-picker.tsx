@@ -1,5 +1,5 @@
 import * as Location from 'expo-location';
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -16,9 +16,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ThemedText } from '@/components/themed-text';
 import { Brand, Radius, Spacing } from '@/constants/theme';
-import { POPULAR_PLACES } from '@/data/places';
 import type { Place } from '@/data/types';
 import { useTheme } from '@/hooks/use-theme';
+import { usePlacesSearch } from '@/hooks/use-places-search';
+import { getPlaceDetails, type PlacePrediction } from '@/utils/places-service';
 
 export type DestinationPickerProps = {
   visible: boolean;
@@ -28,6 +29,12 @@ export type DestinationPickerProps = {
   onClose: () => void;
   onSelect: (place: Place) => void;
 };
+
+type ListItem =
+  | { kind: 'currentLocation' }
+  | { kind: 'sectionHeader'; label: string }
+  | { kind: 'prediction'; prediction: PlacePrediction }
+  | { kind: 'empty'; label: string };
 
 export function DestinationPicker({
   visible,
@@ -39,14 +46,9 @@ export function DestinationPicker({
   const theme = useTheme();
   const [query, setQuery] = useState('');
   const [resolvingGps, setResolvingGps] = useState(false);
+  const [fetchingDetails, setFetchingDetails] = useState<string | null>(null);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return POPULAR_PLACES;
-    return POPULAR_PLACES.filter(
-      (p) => p.name.toLowerCase().includes(q) || (p.hint ?? '').toLowerCase().includes(q),
-    );
-  }, [query]);
+  const { results, loading, sessionToken, resetSession } = usePlacesSearch(query);
 
   const useCurrentLocation = async () => {
     setResolvingGps(true);
@@ -83,6 +85,49 @@ export function DestinationPicker({
     }
   };
 
+  const handlePrediction = async (prediction: PlacePrediction) => {
+    setFetchingDetails(prediction.placeId);
+    try {
+      const details = await getPlaceDetails(prediction.placeId, sessionToken);
+      if (!details) {
+        Alert.alert('No pudimos cargar este lugar', 'Intenta con otra opción.');
+        return;
+      }
+      // Reset the session token now that this billed session is closed.
+      resetSession();
+      onSelect({
+        id: details.placeId,
+        name: details.name,
+        hint: details.formattedAddress,
+        location: details.location,
+      });
+      setQuery('');
+    } finally {
+      setFetchingDetails(null);
+    }
+  };
+
+  // "Mi ubicación actual" is always pinned at the top. Below it we only
+  // surface live Places autocomplete results — no canned shortcuts, since
+  // hardcoded coordinates can drift from reality.
+  const trimmed = query.trim();
+  const isSearching = trimmed.length >= 2;
+  const items: ListItem[] = [];
+  if (showCurrentLocation) items.push({ kind: 'currentLocation' });
+  if (isSearching) {
+    if (results.length > 0) {
+      items.push({ kind: 'sectionHeader', label: 'Resultados' });
+      results.forEach((p) => items.push({ kind: 'prediction', prediction: p }));
+    } else if (!loading) {
+      items.push({ kind: 'empty', label: 'Sin coincidencias. Prueba otro término.' });
+    }
+  } else {
+    items.push({
+      kind: 'empty',
+      label: 'Escribe el nombre de un lugar, calle o dirección para buscar.',
+    });
+  }
+
   return (
     <Modal
       visible={visible}
@@ -116,82 +161,157 @@ export function DestinationPicker({
             <View style={[styles.searchDot, { backgroundColor: Brand.primary }]} />
             <TextInput
               autoFocus
-              placeholder="Busca un lugar, parque o centro..."
+              placeholder="Busca una calle, lugar o dirección..."
               placeholderTextColor={theme.textMuted}
               value={query}
               onChangeText={setQuery}
               style={[styles.input, { color: theme.text }]}
+              autoCorrect={false}
+              autoCapitalize="none"
+              returnKeyType="search"
             />
+            {loading && <ActivityIndicator color={Brand.primary} size="small" />}
           </View>
 
           <FlatList
-            data={filtered}
-            keyExtractor={(p) => p.id}
+            data={items}
+            keyExtractor={keyForItem}
             contentContainerStyle={{ paddingHorizontal: Spacing.four, paddingBottom: Spacing.six }}
             keyboardShouldPersistTaps="handled"
-            ItemSeparatorComponent={() => (
-              <View style={[styles.separator, { backgroundColor: theme.border }]} />
-            )}
-            ListHeaderComponent={
-              showCurrentLocation ? (
-                <Pressable
-                  onPress={useCurrentLocation}
-                  disabled={resolvingGps}
-                  style={({ pressed }) => [
-                    styles.currentLocItem,
-                    {
-                      backgroundColor: theme.backgroundElement,
-                      opacity: pressed ? 0.7 : 1,
-                      borderColor: Brand.accent,
-                    },
-                  ]}>
-                  <View style={[styles.currentLocIcon, { backgroundColor: Brand.accent }]}>
-                    {resolvingGps ? (
-                      <ActivityIndicator color="#fff" size="small" />
-                    ) : (
-                      <View style={styles.gpsRing}>
-                        <View style={styles.gpsDot} />
-                      </View>
-                    )}
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <ThemedText style={{ fontWeight: '700' }}>Mi ubicación actual</ThemedText>
-                    <ThemedText type="small" themeColor="textSecondary">
-                      {resolvingGps ? 'Detectando GPS...' : 'Usar mi posición actual del GPS'}
-                    </ThemedText>
-                  </View>
-                </Pressable>
+            ItemSeparatorComponent={() => null}
+            renderItem={({ item }) =>
+              renderItem({
+                item,
+                theme,
+                resolvingGps,
+                fetchingDetails,
+                onCurrentLocation: useCurrentLocation,
+                onPrediction: handlePrediction,
+              })
+            }
+            ListFooterComponent={
+              isSearching && loading && results.length === 0 ? (
+                <View style={{ paddingVertical: Spacing.three, alignItems: 'center' }}>
+                  <ActivityIndicator color={Brand.primary} />
+                </View>
               ) : null
             }
-            ListEmptyComponent={() => (
-              <ThemedText themeColor="textSecondary" style={{ paddingVertical: Spacing.four }}>
-                No encontramos coincidencias.
-              </ThemedText>
-            )}
-            renderItem={({ item }) => (
-              <Pressable
-                onPress={() => {
-                  onSelect(item);
-                  setQuery('');
-                }}
-                style={({ pressed }) => [styles.item, { opacity: pressed ? 0.65 : 1 }]}>
-                <View style={[styles.itemIcon, { backgroundColor: theme.backgroundElement }]}>
-                  <View style={[styles.pin, { borderColor: Brand.primary }]} />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <ThemedText style={{ fontWeight: '600' }}>{item.name}</ThemedText>
-                  {item.hint ? (
-                    <ThemedText type="small" themeColor="textSecondary">
-                      {item.hint}
-                    </ThemedText>
-                  ) : null}
-                </View>
-              </Pressable>
-            )}
           />
         </KeyboardAvoidingView>
       </SafeAreaView>
     </Modal>
+  );
+}
+
+function keyForItem(item: ListItem, index: number): string {
+  switch (item.kind) {
+    case 'currentLocation': return 'curr';
+    case 'sectionHeader': return `section-${item.label}-${index}`;
+    case 'prediction': return `pred-${item.prediction.placeId}`;
+    case 'empty': return `empty-${index}`;
+  }
+}
+
+function renderItem({
+  item,
+  theme,
+  resolvingGps,
+  fetchingDetails,
+  onCurrentLocation,
+  onPrediction,
+}: {
+  item: ListItem;
+  theme: ReturnType<typeof useTheme>;
+  resolvingGps: boolean;
+  fetchingDetails: string | null;
+  onCurrentLocation: () => void;
+  onPrediction: (prediction: PlacePrediction) => void;
+}) {
+  if (item.kind === 'currentLocation') {
+    return (
+      <Pressable
+        onPress={onCurrentLocation}
+        disabled={resolvingGps}
+        style={({ pressed }) => [
+          styles.currentLocItem,
+          {
+            backgroundColor: theme.backgroundElement,
+            opacity: pressed ? 0.7 : 1,
+            borderColor: Brand.accent,
+          },
+        ]}>
+        <View style={[styles.currentLocIcon, { backgroundColor: Brand.accent }]}>
+          {resolvingGps ? (
+            <ActivityIndicator color="#fff" size="small" />
+          ) : (
+            <View style={styles.gpsRing}>
+              <View style={styles.gpsDot} />
+            </View>
+          )}
+        </View>
+        <View style={{ flex: 1 }}>
+          <ThemedText style={{ fontWeight: '700' }}>Mi ubicación actual</ThemedText>
+          <ThemedText type="small" themeColor="textSecondary">
+            {resolvingGps ? 'Detectando GPS...' : 'Usar mi posición actual del GPS'}
+          </ThemedText>
+        </View>
+      </Pressable>
+    );
+  }
+
+  if (item.kind === 'sectionHeader') {
+    return (
+      <ThemedText
+        type="small"
+        themeColor="textMuted"
+        style={{
+          textTransform: 'uppercase',
+          letterSpacing: 0.5,
+          fontWeight: '700',
+          marginTop: Spacing.three,
+          marginBottom: Spacing.two,
+        }}>
+        {item.label}
+      </ThemedText>
+    );
+  }
+
+  if (item.kind === 'empty') {
+    return (
+      <ThemedText
+        themeColor="textSecondary"
+        style={{ paddingVertical: Spacing.three, textAlign: 'center' }}>
+        {item.label}
+      </ThemedText>
+    );
+  }
+
+  // prediction
+  const { prediction } = item;
+  const busy = fetchingDetails === prediction.placeId;
+  return (
+    <Pressable
+      onPress={() => onPrediction(prediction)}
+      disabled={busy}
+      style={({ pressed }) => [styles.item, { opacity: pressed ? 0.65 : 1 }]}>
+      <View style={[styles.itemIcon, { backgroundColor: theme.backgroundElement }]}>
+        {busy ? (
+          <ActivityIndicator color={Brand.primary} size="small" />
+        ) : (
+          <ThemedText style={{ fontSize: 18 }}>📍</ThemedText>
+        )}
+      </View>
+      <View style={{ flex: 1 }}>
+        <ThemedText style={{ fontWeight: '600' }} numberOfLines={1}>
+          {prediction.mainText}
+        </ThemedText>
+        {prediction.secondaryText ? (
+          <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
+            {prediction.secondaryText}
+          </ThemedText>
+        ) : null}
+      </View>
+    </Pressable>
   );
 }
 
@@ -223,7 +343,6 @@ const styles = StyleSheet.create({
   },
   searchDot: { width: 12, height: 12, borderRadius: 6 },
   input: { flex: 1, fontSize: 16, paddingVertical: 0 },
-  separator: { height: StyleSheet.hairlineWidth, marginLeft: 56 },
   currentLocItem: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -232,7 +351,7 @@ const styles = StyleSheet.create({
     gap: Spacing.three,
     borderRadius: Radius.md,
     borderWidth: 1,
-    marginBottom: Spacing.three,
+    marginBottom: Spacing.two,
   },
   currentLocIcon: {
     width: 40,
@@ -264,5 +383,4 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  pin: { width: 14, height: 14, borderRadius: 7, borderWidth: 3 },
 });

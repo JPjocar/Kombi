@@ -9,11 +9,10 @@ import { DestinationPicker } from '@/components/destination-picker';
 import { KombiMap, type KombiMapHandle, type KombiMarker } from '@/components/map/kombi-map';
 import { ThemedText } from '@/components/themed-text';
 import { AREQUIPA_CENTER, Brand, Radius, Shadows, Spacing } from '@/constants/theme';
-import { COMBI_ROUTES } from '@/data/routes';
+import { loadAllRoutes } from '@/data/routes-repository';
 import type { LatLng, Place } from '@/data/types';
 import { useTheme } from '@/hooks/use-theme';
 import { tripStore, useTripStore } from '@/state/trip-store';
-import { prefetchAllRoutes } from '@/utils/directions-cache';
 import { haversine } from '@/utils/geo';
 import { snapOriginToStreet } from '@/utils/street-snap';
 
@@ -36,6 +35,28 @@ export default function HomeScreen() {
   const [pendingLocation, setPendingLocation] = useState<LatLng | null>(null);
   const [locating, setLocating] = useState(true);
 
+  // Snap points for the trip-planning sheet. Tracked so the map padding
+  // stays in sync with the sheet height — the visible map center always
+  // lands above the sheet.
+  const homeSnapPoints = [120, 320];
+  const [sheetIndex, setSheetIndex] = useState(1);
+  const currentSheetHeight = homeSnapPoints[sheetIndex] ?? homeSnapPoints[homeSnapPoints.length - 1];
+
+  // Push the current padding down to the map whenever the sheet snap or
+  // safe-area changes. fitTo / setView use it to recompute the visible
+  // center, so the user-location dot stays in the un-occluded area.
+  useEffect(() => {
+    const bottomOcclusion = refine
+      ? 140 + insets.bottom // refine footer + safe area
+      : currentSheetHeight + insets.bottom + Spacing.three;
+    mapRef.current?.setMapPadding({
+      top: insets.top + 70,
+      bottom: bottomOcclusion,
+      left: 40,
+      right: 40,
+    });
+  }, [currentSheetHeight, insets.top, insets.bottom, refine]);
+
   // Initial GPS bootstrap (don't auto-fill origin — user must pick explicitly)
   useEffect(() => {
     (async () => {
@@ -49,18 +70,23 @@ export default function HomeScreen() {
             latitude: pos.coords.latitude,
             longitude: pos.coords.longitude,
           };
+          // Setting userLocation triggers the framing effect below, which
+          // does setView with the correct visible-area padding.
           tripStore.setUserLocation(coord);
-          mapRef.current?.setView(coord, 15);
         } catch {}
       }
       setLocating(false);
     })();
   }, []);
 
-  // Warm the Directions cache for every route in the background so the
-  // next screens already have street-following polylines ready.
+  // Warm the routes cache from Supabase so RouteOptions / Tracking can
+  // start instantly. Polylines are pre-computed (PostGIS LineStrings),
+  // no Directions API calls needed at runtime.
   useEffect(() => {
-    prefetchAllRoutes(COMBI_ROUTES);
+    loadAllRoutes().catch((e) => {
+      // eslint-disable-next-line no-console
+      console.warn('[home] failed to preload routes', e);
+    });
   }, []);
 
   // Compose markers for normal mode (refine mode hides them)
@@ -86,14 +112,22 @@ export default function HomeScreen() {
     return out;
   }, [origin, destination, refine]);
 
-  // Auto-fit when origin & destination set (and not refining)
+  // Re-frame the map whenever inputs that affect the visible area change:
+  // sheet snap, origin/destination, or available user location. We use
+  // fitTo (with the configured padding) for two-point views, and setView
+  // for single-point views (just the user dot). Both go through the
+  // padding-aware logic in the WebView so the content always lands in
+  // the un-occluded visible center.
   useEffect(() => {
     if (refine) return;
-    const pts: LatLng[] = [];
-    if (origin) pts.push(origin.location);
-    if (destination) pts.push(destination.location);
-    if (pts.length === 2) mapRef.current?.fitTo(pts, [120, 120]);
-  }, [origin, destination, refine]);
+    if (origin && destination) {
+      mapRef.current?.fitTo([origin.location, destination.location]);
+    } else if (origin) {
+      mapRef.current?.setView(origin.location, 15);
+    } else if (userLocation) {
+      mapRef.current?.setView(userLocation, 15);
+    }
+  }, [origin, destination, userLocation, refine, currentSheetHeight]);
 
   // Enter refine mode for a picked place
   const enterRefine = useCallback((kind: 'origin' | 'destination', place: Place) => {
@@ -299,8 +333,9 @@ export default function HomeScreen() {
         </View>
       ) : (
         <BottomSheet
-          snapPoints={[120, 320]}
+          snapPoints={homeSnapPoints}
           initialIndex={1}
+          onSnapChange={setSheetIndex}
           bottomInset={insets.bottom + Spacing.three}>
           <View style={{ paddingHorizontal: Spacing.four, flex: 1 }}>
             <ThemedText style={{ fontWeight: '800', fontSize: 20, marginBottom: Spacing.two }}>
