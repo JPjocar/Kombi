@@ -57,6 +57,13 @@ export type KombiMapHandle = {
   setMarkerPosition: (id: string, location: LatLng) => void;
   upsertMarker: (marker: KombiMarker) => void;
   removeMarker: (id: string) => void;
+  /**
+   * Adds or replaces an additional polyline alongside the declarative
+   * `polyline` prop. Used by views that need to render multiple route
+   * paths at once (e.g. the admin live map).
+   */
+  upsertPolyline: (id: string, points: LatLng[], color?: string) => void;
+  removePolyline: (id: string) => void;
   setCenterPin: (config: CenterPinConfig) => void;
   /**
    * Sets the visible-area inset used by `fitTo` / `setView` so the map's
@@ -196,6 +203,12 @@ export const KombiMap = forwardRef<KombiMapHandle, KombiMapProps>(function Kombi
       removeMarker(id) {
         prevMarkersRef.current.delete(id);
         post({ type: 'removeMarker', id });
+      },
+      upsertPolyline(id, points, color) {
+        post({ type: 'upsertPolyline', id, points, color });
+      },
+      removePolyline(id) {
+        post({ type: 'removePolyline', id });
       },
       setCenterPin(config) {
         post({

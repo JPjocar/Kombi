@@ -1,0 +1,696 @@
+================================================================================
+              KOMBI — APP DE COMBIS EN AREQUIPA
+              Resumen completo del proyecto
+================================================================================
+
+Aplicación de transporte público enfocada en las "combis" (mini-buses semi-
+formales) de Arequipa, Perú. Permite al usuario planear su viaje, ver opciones
+de ruta con polylines reales y observar las combis en tiempo real. Incluye un
+panel de administración web para gestionar el catálogo de rutas.
+
+
+================================================================================
+STACK TÉCNICO
+================================================================================
+
+- Expo SDK 55, React Native 0.83, React 19.2
+- expo-router con typedRoutes habilitado
+- Plataformas: Android, iOS y Web (mismo bundle)
+- Mapas: Google Maps JavaScript API embebida en un WebView (no se usa
+  react-native-maps porque el flujo via HTML/iframe permite usar Expo Go
+  sin development build).
+- Estado: stores propios con useSyncExternalStore (sin Redux ni Zustand)
+- Persistencia: @react-native-async-storage/async-storage (en web cae a
+  localStorage automáticamente)
+- Backend: Supabase
+   * Base PostgreSQL con extensión PostGIS para almacenar el recorrido de
+     las combis como geometry LINESTRING (SRID 4326)
+   * Lectura/escritura desde el cliente con la clave publishable (anon)
+   * Row Level Security permisiva para esta etapa
+- APIs externas (mismo proyecto de Google Cloud):
+   * Maps JavaScript API (render del mapa)
+   * Directions API vía HTTP fetch (snap origin to street)
+   * Places API (New) — autocomplete con session tokens
+
+Llaves Google usadas en el código:
+   * Maps JS: AIzaSyA8b6svSIlYuI8BTgRO4uSrb6rUci61PyE
+   * Directions + Places (New): AIzaSyD0nnpD1OufRCp3CZ9psdN0AMjTSjOb87w
+
+
+================================================================================
+PANTALLAS Y RUTAS
+================================================================================
+
+La app tiene 5 rutas activas (3 móviles + 2 web-only).
+
+MÓVIL (Android / iOS / Web)
+─────────────────────────────────────────────────────────────────────────────
+1. "/" .................. Home — Planificador de viaje
+2. "/route-options" ..... Opciones de ruta + tiempo real (fusionadas)
+3. (eliminada) .......... La pantalla de tracking se fusionó con route-options
+
+WEB-ONLY (visibles únicamente en navegador)
+─────────────────────────────────────────────────────────────────────────────
+4. "/admin" ............. Dashboard de rutas con mapa en vivo (sticky)
+5. "/admin/new-route" ... Formulario de creación de ruta (KML upload)
+6. "/admin/edit-route/[id]" ... Formulario de edición + eliminación
+
+Los archivos web-only usan el sufijo `.web.tsx` que respeta la convención de
+plataforma de Expo. En Android/iOS hay placeholders mínimos en `.tsx`
+para evitar errores de ruta.
+
+
+================================================================================
+1) HOME — "/" (src/app/index.tsx)
+================================================================================
+
+Pantalla principal con mapa de Arequipa de fondo y un BottomSheet de
+planificación arriba.
+
+FUNCIONALIDADES:
+- Mapa centrado en la Plaza de Armas de Arequipa.
+- Bootstrap silencioso del GPS al montar: si el usuario ya autorizó
+  ubicación, se guarda en `tripStore.userLocation` y se centra el mapa.
+- BottomSheet con dos snap points (120 / 320 px) que se puede arrastrar.
+- Dos filas seleccionables (Origen / Destino) que abren el DestinationPicker.
+- Botón "⇅" para invertir Origen ↔ Destino una vez ambos están definidos.
+- Botón flotante (FAB) de recentrado que apunta al GPS / origen / centro
+  de Arequipa según disponibilidad.
+- Padding dinámico del mapa: cuando el sheet sube/baja se reajusta el
+  inset de la zona visible para que el centro real del mapa quede arriba
+  del sheet, no detrás.
+
+MODO REFINE (ajuste fino del punto)
+- Al elegir un lugar (que no sea GPS ni un item del historial), entra en
+  modo "Refine": pin grande en el centro del mapa, banner informativo
+  arriba y footer con botones Cancelar / Confirmar.
+- Para el ORIGEN: tras "Confirmar", se ejecuta `snapOriginToStreet` que
+  primero busca el polyline de combi más cercano (<350m) y, si no
+  encuentra, dispara una llamada a Directions API con un decoy route para
+  caer en una calle real. El origen siempre queda sobre una vía donde
+  pasa una combi.
+- Para el DESTINO: se respeta el punto exacto que eligió el usuario sin
+  snap (puede ser cualquier lado de la calle).
+- Validación contra "misma ubicación": si origen y destino quedan a
+  menos de 40m uno del otro, alerta y rechaza la selección.
+
+CTA "Buscar combis"
+- Solo se habilita cuando hay origen y destino válidos.
+- Navega a /route-options.
+
+
+================================================================================
+2) DESTINATION PICKER (Modal nativo)
+   src/components/destination-picker.tsx
+================================================================================
+
+Modal a pantalla completa para elegir origen o destino. Mismo componente
+para ambos casos, controlado por el prop `kind`.
+
+CONTENIDO DE LA LISTA:
+- "Mi ubicación actual" siempre arriba (excepto si `showCurrentLocation`
+  es false) con ícono GPS. Resuelve coordenadas vía expo-location.
+- Si el query está vacío: muestra el HISTORIAL del kind correspondiente
+  ("Orígenes recientes" o "Destinos recientes"), o un hint si todavía
+  está vacío.
+- Si el query ≥ 2 chars: muestra resultados de Google Places Autocomplete
+  (sesión iniciada en `usePlacesSearch`, sesgada a un círculo de 25 km
+  alrededor del centro de Arequipa).
+- Header de la sección de historial tiene un botón "Borrar" que limpia
+  el historial completo del kind, previa confirmación.
+
+HISTORIAL DE BÚSQUEDAS (src/utils/search-history.ts)
+- Dos listas separadas: `kombi.history.origin` y `kombi.history.destination`.
+- Persistencia con AsyncStorage (localStorage en web).
+- Máximo 8 entradas por kind.
+- Deduplicación por id (también compara con el sufijo `-refined`).
+- "current-location" NUNCA se guarda (una coord GPS congelada sería
+  engañosa).
+- Cada entrada incluye `usedAt` (ms timestamp) para futuras vistas
+  ordenadas por recencia (hoy se guarda en orden de inserción, ya
+  ordenado del más reciente al más antiguo).
+
+OPTIMIZACIÓN PARA EL TAP-DESDE-HISTORIAL
+- Los items guardados en historial tienen id terminado en "-refined".
+- Al elegir un item del historial, Home detecta el sufijo y aplica
+  el punto directamente sin entrar en modo refine (un solo tap, porque
+  el punto ya estaba ajustado cuando se guardó).
+
+
+================================================================================
+3) ROUTE OPTIONS — "/route-options"
+   src/app/route-options.tsx
+================================================================================
+
+Pantalla fusionada: muestra las opciones de combi PARA EL VIAJE Y las
+combis en tiempo real, todo en una sola vista (antes había una pantalla
+separada de tracking; se eliminó).
+
+FUNCIONALIDADES:
+- Carga las rutas desde Supabase (con caché tras la primera carga).
+- Calcula los matches con `findRouteMatches(origen, destino)` —
+  típicamente 3 a 5 opciones ordenadas por ETA total.
+- Mapa de fondo con:
+   * Polyline de la ruta SELECCIONADA en su color identitario (el más
+     oscuro entre cuerpo y franja, calculado por `pickRouteAccentColor`).
+   * Marcadores INICIO / FINAL para rutas lineales o TERMINAL para
+     rutas de loop unidireccionales.
+   * Pin de origen (verde teal) y destino (naranja).
+   * "Paraderos virtuales" (puntos board/exit): los puntos más
+     cercanos del polyline a origen/destino respectivamente.
+   * 3 combis simuladas moviéndose en vivo a lo largo del polyline.
+
+BOTTOM SHEET con 3 snap points (180 / 420 / 660 px):
+- Header con resumen origen → destino arriba.
+- Card "live" pinneada arriba del listado: BusVisual + nombre + tarifa,
+  "Próxima en M:SS" con cuenta atrás de la combi más próxima, barra de
+  progreso animada (proporcional al gap entre llegadas), y métricas
+  (Promedio, Caminata, Hasta el paso).
+- Listado scrolleable de `RouteCard` con las otras opciones.
+- Tap en otra tarjeta → cambia INSTANTÁNEAMENTE la polyline, marcadores,
+  buses y ETA en el mismo mapa, sin navegación.
+
+LÓGICA DE MATCHING (src/utils/route-matching.ts)
+- Para cada ruta, calcula el punto más cercano al origen (boardPoint)
+  y al destino (exitPoint) sobre su polyline.
+- Calcula la distancia de arco entre ambos (`rawForward = exit.arc -
+  board.arc`).
+- Rutas LOOP (`isLoop = true`): unidireccionales, van start → end y
+  vuelven sin pasajeros. Solo se aceptan si `rawForward >= 500m`. Si el
+  destino queda upstream del origen, la ruta NO matchea (esto se
+  corrigió porque antes hacía wraparound erróneo).
+- Rutas LINEALES (`isLoop = false`): bouncean ida y vuelta sobre la
+  misma calle. Acepta cualquier dirección: `inBus = abs(rawForward)`.
+- Score considera ETA total (walk + bus + wait) y directness.
+- Si no hay rutas dentro del presupuesto de caminata (1000m por defecto),
+  relaja la restricción y muestra las mejores disponibles igual.
+
+
+================================================================================
+4) SIMULACIÓN DE BUSES EN TIEMPO REAL
+   src/hooks/use-bus-simulation.ts
+================================================================================
+
+Hook que anima 3 combis por ruta a lo largo de su polyline. Concepto de
+"virtual cycle":
+
+- LOOP: cycleLength = total del polyline. Cuando un bus completa el
+  ciclo, teletransporta del final al inicio (representa que terminó
+  su corrida y empieza otra desde el origen).
+- LINEAL: cycleLength = 2 × total. La primera mitad mapea 1:1 al
+  polyline; la segunda mitad se "pliega" (`2*total − cycleDist`) para
+  que el bus rebote del final al inicio sobre la misma vía.
+
+Los 3 buses se inicializan a `cycleLength × (i+1)/(N+1)` para mantener
+distancia uniforme entre ellos en cualquier modo.
+
+Tick cada 1500 ms:
+- Avanza `cycleDistanceM += speedMps * dt`.
+- Si cruzó el cycleLength: para loops se hace `setMarkerPosition`
+  (snap instantáneo), para lineales se hace `animateMarker` (interpolación
+  suave porque el bounce es continuo).
+- IDs de marcador con prefijo `bus-${routeId}-${i}` para que al cambiar
+  de ruta los IDs viejos desaparezcan limpiamente y los nuevos se
+  inicialicen en las nuevas posiciones (sin "buses fantasma").
+
+ETA hacia el board point:
+- Loop: 1 target por ciclo (forward pass en `boardDist`).
+- Lineal: 2 targets por ciclo (`boardDist` y `2*total − boardDist`,
+  que físicamente son el mismo punto pero llegando por diferentes
+  direcciones).
+- Toma el delta más chico → próxima llegada sin importar la dirección.
+
+Progress bar: 1 - nextEta / interval (donde interval es el gap esperado
+entre llegadas, calculado como cycleLength / visitsPerCycle / speedMps).
+
+
+================================================================================
+5) MAPA — KombiMap (RN + Web)
+   src/components/map/kombi-map.tsx (native)
+   src/components/map/kombi-map.web.tsx (web)
+   src/components/map/map-html.ts (Google Maps embedded)
+================================================================================
+
+Un solo componente con dos implementaciones de transporte:
+- NATIVE: WebView de react-native-webview con bridge bidireccional vía
+  postMessage / injectJavaScript.
+- WEB: iframe con srcDoc y un puente vía `window.ReactNativeWebView` (
+  emulado) + `window.handleMessage`.
+
+API IMPERATIVA (KombiMapHandle):
+- `fitTo(points, padding?)` — encuadra todos los puntos en la zona visible.
+- `setView(center, zoom?)` — centra usando proyección y offset por padding.
+- `animateMarker(id, to, durationMs)` — interpolación suave.
+- `setMarkerPosition(id, location)` — snap instantáneo (cancela animación).
+- `upsertMarker(marker)` — alta/actualización imperativa.
+- `removeMarker(id)`.
+- `upsertPolyline(id, points, color?)` — múltiples polylines simultáneas
+  (usado por el admin live map).
+- `removePolyline(id)`.
+- `setCenterPin(config)` — pin grande centrado para el modo refine.
+- `setMapPadding(padding)` — inset para que fitTo/setView calculen el
+  centro real arriba del bottom sheet.
+- `fetchDirections(waypoints)` — Directions API vía JS SDK del mapa
+  (retorna LatLng[]).
+
+PROPS DECLARATIVAS:
+- `userLocation` — punto azul GPS.
+- `markers` — diff-based sync. Para markers tipo 'bus' se EXCLUYE
+  `location` de la firma del diff para que animateMarker no se vea
+  pisado por un upsert.
+- `polyline` — polyline simple (atajo de un solo trazo).
+- `interactive`, `centerPin`, `onMapPress`, `onMarkerPress`, `onIdle`,
+  `onReady`.
+
+TIPOS DE MARCADOR (renderizados como SVG inline):
+- origin / destination → pin con ícono de persona / bandera de meta.
+- stop → círculo concéntrico (paradero virtual).
+- bus → minibus con franja pintada y código encima.
+- terminus → badge con etiqueta INICIO / FINAL / TERMINAL (texto
+  contrastado por luminancia).
+- pin → pin genérico.
+
+ESTILOS DEL MAPA:
+- Light y dark style propios (carreteras blancas, highways naranjas).
+- POI / transit ocultos.
+
+EVENTOS RN → WEB (vía handleMessage):
+- setView, fitTo, setUser, setMarkers, upsertMarker, removeMarker,
+  animateMarker, setMarkerPosition, setPadding, setPolyline,
+  upsertPolyline, removePolyline, setInteractive, setCenterPin,
+  computeDirections.
+
+READY DEFERIDO:
+- El mapa solo emite `ready` después de la primera `idle` (la proyección
+  ya está disponible). Mientras tanto las llamadas se encolan y se
+  flushean cuando el bridge está vivo.
+
+
+================================================================================
+6) ADMIN DASHBOARD — "/admin"
+   src/app/admin/index.web.tsx
+================================================================================
+
+Panel web para gestionar el catálogo de rutas, con mapa en vivo a la
+derecha. Layout en dos columnas: tabla scrolleable a la izquierda y mapa
+sticky a la derecha.
+
+CABECERA:
+- Pill de marca + chip "Admin".
+- Botones "↻ Recargar" y "+ Nueva ruta".
+
+STATS ROW (5 tarjetas):
+- Rutas registradas.
+- Empresas de transporte.
+- Tarifa promedio (S/).
+- Rutas circulares (X / Y).
+- Puntos totales (sumatoria de vértices de polylines).
+
+TABLA DE RUTAS (columna izquierda):
+- Buscador por código, nombre o empresa.
+- Columnas ordenables: Código, Ruta, Empresa, Tarifa, Puntos, Tipo (loop
+  vs lineal), Acciones (Editar / Eliminar).
+- CombiChip visual con el cuerpo + franja real de la ruta + código.
+- Indicador "ActiveDot" en la primera columna para marcar las filas
+  activas en el mapa.
+- Filas activas con fondo naranja suave.
+- Click en la fila → toggle de la ruta en el mapa.
+- Delete con confirm; si la ruta eliminada estaba activa en el mapa,
+  también sale del mapa.
+
+MAPA EN VIVO (columna derecha, sticky con top: 16):
+- Hasta 5 RUTAS ACTIVAS simultáneamente (constante MAX_ACTIVE_ROUTES).
+- Toggle FIFO: si ya hay 5 activas y haces click en una sexta, sale la
+  primera que activaste.
+- Click en una fila YA activa → la desactiva (toggle puro).
+- Header del mapa muestra "N de 5 rutas activas" y botón "Limpiar".
+- Chips removibles por cada ruta activa con el color principal/franja
+  real y "×" para sacarla.
+- Estado vacío cuando no hay rutas activas: ícono 🚐 y mensaje
+  explicativo.
+
+COMPONENTE AdminLiveMap (src/components/admin/admin-live-map.tsx):
+- Recibe `activeRoutes: CombiRoute[]`.
+- Sync imperativo de polylines (drawnIdsRef) — upsertPolyline al agregar,
+  removePolyline al quitar.
+- Cleanup al desmontar para no fugar instancias de google.maps.Polyline.
+- Marcadores declarativos: terminus por ruta + buses simulados.
+- Re-encuadre con `fitTo` solo cuando cambia el set activo (no en cada
+  tick de bus para evitar jitter).
+
+HOOK useMultiBusSimulation (src/hooks/use-multi-bus-simulation.ts):
+- Como useBusSimulation pero para múltiples rutas en paralelo.
+- Mantiene buses por route.id; al activar una ruta nueva, los buses se
+  spawneane vejos espaciados uniformemente sobre su ciclo, sin afectar
+  las posiciones de los buses de otras rutas activas.
+- Un solo setInterval global mueve todos los buses → llamadas al WebView
+  batched.
+
+
+================================================================================
+7) ADMIN — NUEVA RUTA "/admin/new-route" / EDITAR "/admin/edit-route/[id]"
+   src/app/admin/new-route.web.tsx
+   src/app/admin/edit-route/[id].web.tsx
+   src/components/admin/route-form.tsx
+================================================================================
+
+Formularios compartidos (mismo RouteForm en modo "create" o "edit").
+
+CAMPOS:
+- Empresa (con autocomplete via datalist desde la tabla
+  empresas_transporte; permite crear una nueva).
+- Código (UNIQUE en BD).
+- Nombre completo de la ruta.
+- Tarifa en S/.
+- Velocidad promedio (km/h).
+- Toggle "es circular" (loop vs lineal).
+- Color principal (cuerpo) y color de franja (con color pickers nativos).
+- Descripción visual (texto libre).
+- KML del recorrido: archivo .kml que se parsea en cliente, se extrae el
+  `<LineString>` más largo, y se convierte a EWKT `SRID=4326;LINESTRING(...)`
+  para guardar como geometry en Supabase.
+
+EN MODO EDICIÓN:
+- Carga los datos existentes vía `supabase.from('rutas').select()`.
+- Si el admin no sube otro KML, mantiene el recorrido actual.
+- Botón "🗑 Eliminar ruta" con confirm que hace DELETE en Supabase y
+  redirige al dashboard.
+
+PARSEADOR KML (src/utils/kml-parser.ts):
+- `parseKml(raw)` extrae el `<LineString>/<coordinates>` con más puntos
+  (los KML de COTUM y similares tienen varios; se queda con el principal).
+- Formato fuente: lng,lat,alt separados por coma + espacios/newlines
+  entre tuplas.
+- `polylineToEwkt(points)` arma el string final para INSERT/UPDATE.
+
+SCROLL FIX (problema corregido):
+- Cada `S.page` ahora usa `height: 100vh; overflowY: auto` para ser su
+  propio scroll container. expo-router en web envuelve cada pantalla en
+  un contenedor con `overflow: hidden`; sin esto la página se recortaba
+  cuando el formulario crecía.
+- En new-route y edit-route se agregó `alignItems: 'flex-start'` para que
+  el card no se estire verticalmente con el flex centrado.
+
+
+================================================================================
+8) MODELO DE DATOS (Supabase)
+================================================================================
+
+TABLAS:
+- roles ........... id_rol, nombre
+- usuarios ........ id_usuario, nombre, email, id_rol (sin auth todavía)
+- empresas_transporte ... id_empresa, nombre (UNIQUE)
+- rutas ........... id_ruta, id_empresa (FK), codigo (UNIQUE),
+                    nombre_ruta, color_hex, color_franja,
+                    descripcion_visual, tarifa NUMERIC(4,2),
+                    velocidad_kmh NUMERIC(4,1), es_circular BOOLEAN,
+                    recorrido geometry(LINESTRING, 4326)
+
+NOTA: NO hay tabla de paraderos. En Arequipa las combis paran donde se
+las flagueas, así que el "paradero virtual" se calcula dinámicamente en
+runtime como el punto del polyline más cercano al origen/destino.
+
+POSTGREST devuelve la columna `recorrido` automáticamente como GeoJSON
+parseado vía la extensión PostGIS — no hace falta decodificar WKB en el
+cliente.
+
+ARCHIVOS RELACIONADOS:
+- supabase/seed.sql — DDL + INSERTs con 4 rutas reales precomputadas.
+- scripts/generate-routes-sql.mjs — script Node que precomputa los
+  recorridos llamando a Directions API y emite el SQL final.
+
+CACHÉ EN CLIENTE (src/data/routes-repository.ts):
+- `loadAllRoutes()` con caché a nivel de módulo + dedupe de in-flight.
+- `getCachedRoutes()` para acceso síncrono cuando ya está warm.
+- `invalidateRoutesCache()` tras admin operations.
+
+
+================================================================================
+9) UTILIDADES Y HOOKS
+================================================================================
+
+src/utils/
+- geo.ts ............... haversine, cumulativeDistances,
+                         nearestPointWithArc, lerpLatLng,
+                         formatMeters, formatMinutes.
+- route-matching.ts .... findRouteMatches con scoring + fallback relajado.
+- directions-service.ts  HTTP client para Directions API + snapPointToRoad.
+- places-service.ts .... Places API (New) — autocomplete + details +
+                         session tokens.
+- street-snap.ts ....... snapOriginToStreet: combi cache primero,
+                         Directions decoy como fallback.
+- kml-parser.ts ........ parseKml + polylineToEwkt.
+- route-colors.ts ...... pickRouteAccentColor + contrastTextOn.
+- search-history.ts .... getHistory / addToHistory / clearHistory
+                         por kind, persistencia con AsyncStorage.
+
+src/hooks/
+- use-color-scheme.ts ......... light/dark detection.
+- use-theme.ts ................ Colors[scheme].
+- use-places-search.ts ........ debounce + session token + biased
+                                autocomplete.
+- use-bus-simulation.ts ....... simulación 1 ruta para route-options.
+- use-multi-bus-simulation.ts . simulación N rutas para admin.
+
+src/state/
+- trip-store.ts — origin / destination / userLocation con
+  useSyncExternalStore. (Antes tenía selectedMatch; se quitó al fusionar
+  route-options con tracking).
+
+
+================================================================================
+10) COMPONENTES UI
+================================================================================
+
+src/components/
+- themed-text.tsx ........... Text con variantes (default/title/small/etc.)
+                              y color del tema.
+- themed-view.tsx ........... View con backgroundColor del tema.
+- bottom-sheet.tsx .......... Sheet con PanGestureHandler + Reanimated y
+                              snap points configurables + onSnapChange.
+- bus-visual.tsx ............ Render del cuerpo + franja del bus + código.
+- destination-picker.tsx .... Modal del picker (descrito arriba).
+- route-card.tsx ............ Tarjeta de opción de ruta con timeline.
+- hint-row.tsx .............. Fila de hint con ícono.
+- map/kombi-map(.web).tsx .. Componente del mapa (descrito arriba).
+- map/map-html.ts ........... HTML del Google Maps embebido.
+- admin/route-form.tsx ...... Formulario compartido crear/editar ruta.
+- admin/admin-live-map.tsx .. Mapa en vivo del dashboard admin.
+
+
+================================================================================
+11) DESIGN SYSTEM (src/constants/theme.ts)
+================================================================================
+
+BRAND:
+- primary: #FF6A3D (naranja volcánico)
+- primaryDark: #E0532A
+- primarySoft: #FFE3D6
+- secondary: #1F2A44 (azul oscuro)
+- accent: #2BC4B4 (verde teal)
+- warning: #F2C744
+- danger: #E74C5E
+- success: #2ECC71
+
+PALETAS light / dark con: text, textSecondary, textMuted, background,
+backgroundElement, backgroundSelected, surface, border, overlay, accent,
+accentSoft, onAccent.
+
+SPACING (escala): half=2, one=4, two=8, three=16, four=24, five=32, six=64.
+RADIUS: sm=8, md=14, lg=20, xl=28, pill=999.
+SHADOWS: card (sutil) y floating (más pronunciado).
+
+AREQUIPA_CENTER = { latitude: -16.39889, longitude: -71.535 } (Plaza de
+Armas).
+
+
+================================================================================
+12) DECISIONES TÉCNICAS RELEVANTES
+================================================================================
+
+POR QUÉ WEBVIEW + GOOGLE MAPS JS API EN VEZ DE react-native-maps:
+- Funciona en Expo Go sin necesidad de development build.
+- Mismo código en native y web (sustituyendo WebView por iframe).
+- Acceso completo a la JS API: estilos custom, Directions, snap-to-road.
+
+POLYLINES PRECOMPUTADAS EN BD:
+- Las rutas tienen 200-400 puntos cada una.
+- Calcularlas en tiempo real con Directions API por cada match costaría
+  centavos por viaje y agregaría latencia.
+- Se precomputan UNA VEZ (script generate-routes-sql.mjs) y se guardan
+  como LINESTRING en PostGIS. Las pantallas leen de la caché y dibujan
+  inmediatamente.
+
+PARADEROS VIRTUALES (NO HAY TABLA DE PARADEROS):
+- Por decisión del producto: en Arequipa las combis paran en cualquier
+  esquina cuando las flagueas.
+- El "board point" y "exit point" se computan dinámicamente como el
+  punto más cercano del polyline a origen/destino. Esto produce
+  resultados naturales: si pones el origen en una esquina, la combi te
+  recoge ahí mismo.
+
+DIFF DE MARCADORES CON EXCLUSIÓN DE BUSES:
+- El sync de markers compara firmas JSON. Para tipo 'bus' la firma
+  excluye `location` porque las posiciones cambian cada 1.5s y un
+  upsert rompería la animación. Las posiciones de buses van por la
+  ruta imperativa `animateMarker`.
+
+VIRTUAL CYCLE PARA SIMULACIÓN:
+- Unifica loops y lineales bajo el mismo modelo de avance constante
+  sobre un valor escalar `cycleDistanceM`.
+- Para loops el wraparound es un teleport (sentido físico: combi
+  terminó su corrida y empieza otra).
+- Para lineales el "wrap" en realidad es un rebote, así que la posición
+  visual se calcula plegando la segunda mitad del ciclo.
+
+FIX DE RUTAS CIRCULARES UNIDIRECCIONALES:
+- Antes, las rutas con `isLoop=true` se trataban como bucles geométricos
+  con wraparound. Esto era incorrecto: en realidad las "circulares" de
+  Arequipa son unidireccionales (van de A a B y vuelven sin pasajeros).
+- Se corrigió: para loops, `inBus = rawForward` sin wraparound, y si es
+  negativo (destino antes del origen en el sentido de marcha) se
+  descarta. Las lineales siguen aceptando ambas direcciones.
+
+FUSIÓN ROUTE-OPTIONS + TRACKING:
+- Antes había una pantalla extra de tracking a la que llegabas tras
+  presionar "Seguir en vivo".
+- Por feedback del usuario se fusionaron: el live tracking ya aparece
+  inmediatamente al presionar "Buscar combis", y cambiar de ruta cambia
+  todo en sitio sin navegar. Más directo, menos taps.
+
+PICKER SIN LUGARES HARDCODEADOS:
+- Antes había una lista de "lugares populares" con coordenadas fijas.
+- Algunos quedaron desactualizados (ej. Mall Porongoche tenía coords
+  incorrectas). Se eliminaron en favor del historial real del usuario.
+
+
+================================================================================
+13) RESUMEN DE LO HECHO EN LAS ÚLTIMAS SESIONES
+================================================================================
+
+(Listo en orden cronológico de las mejoras pedidas, después del scaffolding
+inicial del proyecto)
+
+1. Switch a Google Maps con API key + 5 rutas + simulación de combis +
+   panel deslizable.
+2. Directions API real para polylines que siguen las calles (sin líneas
+   rectas entre puntos).
+3. Markers INICIO/FINAL en terminales + snap del origen a la calle.
+4. Solo 3 rutas reales con datos verificados; manejo separado de loops
+   vs lineales + markers de terminus diferenciados.
+5. Backend con Supabase: rutas + empresas + (sin paraderos por decisión
+   de producto).
+6. Conexión de la app a Supabase y eliminación de todas las rutas
+   hardcodeadas.
+7. Google Places (New) para autocomplete de destinos con session tokens.
+8. Formulario web-only para crear rutas vía upload de KML.
+9. Dashboard admin completo con estadísticas, tabla, búsqueda, ordenado,
+   edición y eliminación.
+10. Eliminación de "lugares populares" del picker en favor del historial
+    real (precomputed locations eran inexactas).
+11. Fix de buses lineales que no aparecían como opciones (Math.abs sobre
+    rawForward).
+12. Fix de simulación: virtual cycle unificado para loops y lineales con
+    rebote visual.
+13. (Intento de auth con login/register — REVERTIDO por pedido del
+    usuario)
+14. Historial persistente de búsquedas por origen/destino, con dedupe y
+    botón "Borrar" por kind.
+15. Fusión de route-options + tracking en una sola pantalla con buses en
+    vivo desde el primer tap a "Buscar combis".
+16. Fix de rutas circulares unidireccionales en route-matching (sin
+    wraparound, rechaza viajes inversos).
+17. Mapa en vivo en el panel admin: hasta 5 rutas activas en simultáneo,
+    toggle FIFO con eviction al pasar el límite, click sobre una ruta
+    activa la desactiva, chips removibles, refit automático.
+18. Soporte multi-polyline en KombiMap (upsertPolyline / removePolyline).
+19. Fix del mapa admin en blanco: el View wrapper colapsaba a 0x0 dentro
+    del div sticky no-flex. Se quitó el wrapper.
+20. Fix de scroll en /admin/*: cada página web ahora es su propio scroll
+    container (height: 100vh + overflowY: auto), por la pantalla de
+    expo-router web que envuelve todo con overflow:hidden.
+
+
+================================================================================
+14) ARCHIVOS PRINCIPALES (TREE)
+================================================================================
+
+src/
+├── app/
+│   ├── _layout.tsx                  Stack root (index, route-options, admin)
+│   ├── index.tsx                    Home
+│   ├── route-options.tsx            Opciones + live tracking fusionados
+│   └── admin/
+│       ├── _layout.tsx              Stack interno admin
+│       ├── index.web.tsx            Dashboard
+│       ├── index.tsx                Placeholder native
+│       ├── new-route.web.tsx        Crear ruta
+│       ├── new-route.tsx            Placeholder native
+│       └── edit-route/
+│           ├── _layout.tsx
+│           ├── [id].web.tsx         Editar/Eliminar ruta
+│           └── [id].tsx             Placeholder native
+├── components/
+│   ├── bottom-sheet.tsx
+│   ├── bus-visual.tsx
+│   ├── destination-picker.tsx
+│   ├── hint-row.tsx
+│   ├── route-card.tsx
+│   ├── themed-text.tsx
+│   ├── themed-view.tsx
+│   ├── admin/
+│   │   ├── admin-live-map.tsx
+│   │   └── route-form.tsx
+│   └── map/
+│       ├── kombi-map.tsx            (Native: react-native-webview)
+│       ├── kombi-map.web.tsx        (Web: iframe)
+│       └── map-html.ts              (Google Maps embebido)
+├── constants/
+│   └── theme.ts
+├── data/
+│   ├── routes-repository.ts         Supabase fetcher + caché
+│   └── types.ts                     LatLng, Place, CombiRoute, RouteMatch
+├── hooks/
+│   ├── use-bus-simulation.ts
+│   ├── use-color-scheme(.web).ts
+│   ├── use-multi-bus-simulation.ts
+│   ├── use-places-search.ts
+│   └── use-theme.ts
+├── lib/
+│   └── supabase.ts                  createClient (anon, sin auth)
+├── state/
+│   └── trip-store.ts
+└── utils/
+    ├── directions-service.ts
+    ├── geo.ts
+    ├── kml-parser.ts
+    ├── places-service.ts
+    ├── route-colors.ts
+    ├── route-matching.ts
+    ├── search-history.ts
+    └── street-snap.ts
+
+scripts/
+└── generate-routes-sql.mjs          Precomputa rutas con Directions
+
+supabase/
+└── seed.sql                         DDL + INSERTs con 4 rutas reales
+
+example_kotum.kml                    KML de ejemplo (COTUM Línea B)
+
+
+================================================================================
+15) RUTAS COMBIS YA SEMBRADAS (4 rutas precomputadas)
+================================================================================
+
+- L-3   "Socabaya – Cayma"             COTASPA — circular, 249 puntos
+- L-14  "Mariano Melgar – Tiabaya"     Servis 14 — circular, 292 puntos
+- L-8   "Cono Norte – Paucarpata"      Transportes 8 SRL — circular, 324 puntos
+- COT-B "Pachacutec – Porongoche"      COTUM Express — circular, 336 puntos
+
+Tarifa por defecto S/ 1.30, velocidad promedio 22-26 km/h según ruta.
+
+
+================================================================================
+FIN DEL RESUMEN
+================================================================================

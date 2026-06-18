@@ -15,7 +15,9 @@
  *   animateMarker { id, to, durationMs }
  *   setMarkerPosition { id, location }     // instant snap, cancels animation
  *   setPadding { top, right, bottom, left } // visible-area inset used by fit/setView
- *   setPolyline { points, color }
+ *   setPolyline { points, color }          // single-polyline shortcut (default id)
+ *   upsertPolyline { id, points, color }   // multi-polyline: add or replace one
+ *   removePolyline { id }                  // multi-polyline: remove one
  *   setInteractive { enabled }
  *   setCenterPin { visible, color, label }
  *   computeDirections { requestId, waypoints }
@@ -114,7 +116,12 @@ export function buildMapHtml(opts: {
 
       var map;
       var markersById = {};
-      var polylineLayer = null;
+      // Polylines are now keyed by id so the admin map can render several
+      // routes simultaneously. The single-polyline setPolyline shortcut
+      // (used by mobile screens) routes through the same map using the
+      // reserved id below.
+      var polylinesById = {};
+      var DEFAULT_POLY_ID = '__default__';
       var userMarker = null;
       var animations = {};
       /**
@@ -298,11 +305,12 @@ export function buildMapHtml(opts: {
         userMarker.setMap(map);
       }
 
-      function setPolyline(points, color) {
-        if (polylineLayer) { polylineLayer.setMap(null); polylineLayer = null; }
+      function upsertPolyline(id, points, color) {
+        var existing = polylinesById[id];
+        if (existing) { existing.setMap(null); delete polylinesById[id]; }
         if (!points || !points.length) return;
         var path = points.map(function(p) { return { lat: p.latitude, lng: p.longitude }; });
-        polylineLayer = new google.maps.Polyline({
+        polylinesById[id] = new google.maps.Polyline({
           path: path,
           strokeColor: color || '#FF6A3D',
           strokeOpacity: 0.95,
@@ -310,6 +318,18 @@ export function buildMapHtml(opts: {
           geodesic: false,
           map: map,
         });
+      }
+
+      function removePolyline(id) {
+        var existing = polylinesById[id];
+        if (!existing) return;
+        existing.setMap(null);
+        delete polylinesById[id];
+      }
+
+      function setPolyline(points, color) {
+        // Backward-compat single-polyline path used by mobile screens.
+        upsertPolyline(DEFAULT_POLY_ID, points, color);
       }
 
       function setMarkerPosition(id, location) {
@@ -494,6 +514,8 @@ export function buildMapHtml(opts: {
               case 'upsertMarker': return upsertMarker(data.marker);
               case 'removeMarker': return removeMarker(data.id);
               case 'setPolyline': return setPolyline(data.points, data.color);
+              case 'upsertPolyline': return upsertPolyline(data.id, data.points, data.color);
+              case 'removePolyline': return removePolyline(data.id);
               case 'animateMarker': return animateMarker(data.id, data.to, data.durationMs);
               case 'setMarkerPosition': return setMarkerPosition(data.id, data.location);
               case 'setPadding': return setPadding(data.padding);

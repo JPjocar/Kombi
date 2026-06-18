@@ -163,11 +163,16 @@ export default function EditRouteAdminWeb() {
 
 const S: Record<string, React.CSSProperties> = {
   page: {
-    minHeight: '100vh',
+    // Make the page itself the scroll container so tall forms (e.g. with
+    // a large alert/preview block) can scroll instead of being clipped by
+    // expo-router's web screen wrapper.
+    height: '100vh',
+    overflowY: 'auto',
     background: '#F5F7FB',
     padding: '32px 16px',
     display: 'flex',
     justifyContent: 'center',
+    alignItems: 'flex-start',
     fontFamily:
       '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
   },
