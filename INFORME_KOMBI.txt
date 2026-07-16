@@ -1,0 +1,1559 @@
+================================================================================
+                    INFORME TÉCNICO Y DE DISEÑO — PROYECTO KOMBI
+                Aplicación de transporte público urbano para Arequipa
+                              Fecha: 2026-07-16
+================================================================================
+
+
+TABLA DE CONTENIDOS
+-------------------------------------------------------------------------------
+  1.  Resumen ejecutivo
+  2.  Contexto y problema que resuelve
+  3.  Arquitectura general
+  4.  Stack tecnológico
+  5.  Estructura del proyecto
+  6.  Base de datos — modelo, PostGIS y seguridad
+  7.  Autenticación y autorización
+  8.  Aplicación de pasajero (web + móvil)
+  9.  Panel administrativo (web)
+ 10.  Sistema de diseño ("AdminTokens")
+ 11.  Algoritmos clave — matching y ETA
+ 12.  Integraciones externas
+ 13.  Gestión de estado
+ 14.  Componentes reutilizables
+ 15.  Adaptación multiplataforma (web / iOS / Android)
+ 16.  Build, despliegue y APK
+ 17.  Seguridad end-to-end
+ 18.  UX / UI — Principios generales
+ 19.  UX / UI — 10 Heurísticas de Nielsen (mapeo evidencial)
+ 20.  Rendimiento y optimizaciones
+ 21.  Limitaciones actuales y roadmap
+ 22.  Métricas y cierre
+
+
+
+================================================================================
+1.  RESUMEN EJECUTIVO
+================================================================================
+
+Kombi es una plataforma dual (aplicación de pasajero + panel administrativo)
+que resuelve un problema real del transporte público arequipeño: la falta de
+información unificada sobre qué combi tomar para llegar de un punto A a un
+punto B, con qué operador, qué color de vehículo, cuánto se camina y cuánto
+demora el trayecto.
+
+Está construida con Expo SDK 55 (React Native 0.83 + React 19.2) para máxima
+portabilidad — el mismo código corre en Android, iOS y navegador web (SSR
+estático). El backend usa Supabase (PostgreSQL 15 + PostGIS + Auth + RLS),
+combinado con Google Maps Platform (Maps JS, Directions, Places).
+
+La aplicación de pasajero es completamente anónima y de lectura pública. El
+panel admin exige autenticación con rol específico (`app_metadata.role='admin'`)
+y permite gestionar rutas de forma completamente visual: se sube un archivo
+KML exportado desde Google My Maps y el sistema extrae la polilínea, colores
+y metadatos automáticamente. También administra la flota (placas + estado
+operativo) y muestra un mapa en vivo con hasta 5 rutas simuladas en tiempo
+real siguiendo la geometría real de las calles de Arequipa.
+
+
+
+================================================================================
+2.  CONTEXTO Y PROBLEMA QUE RESUELVE
+================================================================================
+
+2.1  Problema
+-------------
+El transporte público en Arequipa está atomizado en decenas de operadores
+(COTASA, ETRANSA, etc.), cada uno con múltiples rutas identificadas por
+código (L-3, COT-B) y por el patrón visual del vehículo (cuerpo blanco con
+franja naranja, techo rojo, etc.). Un pasajero no conoce el 100% de las
+rutas ni los recorridos reales. Los combis no tienen paraderos fijos: la
+persona levanta la mano en cualquier punto del recorrido.
+
+Los problemas específicos que resuelve Kombi son:
+  •  ¿Qué combi(s) me sirven para ir de este punto a ese otro?
+  •  ¿Cómo la reconozco visualmente cuando pase?
+  •  ¿Cuánto camino hasta subir y cuánto camino al bajar?
+  •  ¿Cuánto tiempo total tomará el viaje?
+  •  ¿Cuánto cuesta el pasaje?
+
+2.2  Actores del sistema
+------------------------
+  •  PASAJERO — usuario final, anónimo, usa la app en el celular o el
+     navegador. No requiere cuenta.
+
+  •  ADMINISTRADOR — persona autenticada del equipo Kombi que gestiona la
+     base de rutas (agregar, editar, activar/desactivar) y la flota de
+     combis por ruta.
+
+2.3  Alcance geográfico
+-----------------------
+Arequipa metropolitana. La caja de mapa por defecto está centrada en
+-16.3989, -71.5350 (Plaza de Armas) con zoom 12. Las búsquedas de lugares
+(Places API) están sesgadas por bounding box a la ciudad.
+
+
+
+================================================================================
+3.  ARQUITECTURA GENERAL
+================================================================================
+
+3.1  Diagrama lógico (alto nivel)
+---------------------------------
+
+     ┌────────────────────────┐        ┌────────────────────────┐
+     │   APP PASAJERO         │        │   PANEL ADMIN          │
+     │   (Android / iOS /     │        │   (Web only)           │
+     │    Web navegador)      │        │                        │
+     │                        │        │  • Login Supabase Auth │
+     │  • Sin login           │        │  • CRUD rutas          │
+     │  • Buscar A→B          │        │  • CRUD combis         │
+     │  • Ver opciones ruta   │        │  • Mapa vivo simulado  │
+     │  • Mapa con recorrido  │        │  • Upload KML          │
+     └───────────┬────────────┘        └───────────┬────────────┘
+                 │                                 │
+                 │  HTTP + RLS anon key           │  HTTP + JWT admin
+                 ▼                                 ▼
+     ┌───────────────────────────────────────────────────────────┐
+     │                    SUPABASE (nube)                        │
+     │                                                           │
+     │   ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  │
+     │   │ Auth (JWT +  │  │ PostgreSQL   │  │ Row Level    │  │
+     │   │ app_metadata)│  │ + PostGIS    │  │ Security     │  │
+     │   └──────────────┘  └──────────────┘  └──────────────┘  │
+     │                                                           │
+     │   Tablas: rutas, empresas_transporte, combis, auth.users  │
+     └───────────────────────────────────────────────────────────┘
+                 ▲                                 ▲
+                 │                                 │
+                 │  Google Maps JS + Directions   │
+                 │  + Places API                   │
+                 ▼                                 │
+     ┌───────────────────────────────────────────────────────────┐
+     │              GOOGLE MAPS PLATFORM                         │
+     │  • Maps JavaScript API (render de mapa embebido en WebView)│
+     │  • Directions API (rutas road-following para KML → poly)  │
+     │  • Places API New (autocompletar de origen/destino)       │
+     └───────────────────────────────────────────────────────────┘
+
+3.2  Patrones arquitectónicos aplicados
+---------------------------------------
+  •  Layered architecture — presentación (componentes) → estado (stores)
+     → datos (repositorios) → backend (Supabase).
+  •  Repository pattern — `combis-repository.ts`, `routes-repository.ts`,
+     `places.ts` encapsulan el acceso a datos. Los componentes nunca
+     llaman a `supabase` directamente.
+  •  Store pattern con `useSyncExternalStore` (auth-store, trip-store) —
+     evita dependencia de Redux/Zustand para state global ligero.
+  •  Platform-specific modules — archivos `.web.tsx` y `.tsx` conviven;
+     el bundler de Metro/Webpack elige según plataforma.
+  •  Server-Static Web — `expo-router` con `web.output: "static"`
+     pre-renderiza HTML plano para SEO y carga rápida.
+
+
+
+================================================================================
+4.  STACK TECNOLÓGICO
+================================================================================
+
+4.1  Frontend / cross-platform
+------------------------------
+  •  Expo SDK 55.0.24
+  •  React 19.2.0
+  •  React Native 0.83.6
+  •  React Native Web 0.21.0
+  •  Expo Router 55.0.14 (file-based routing con soporte de `typedRoutes`)
+  •  React DOM 19.2.0 (para el web)
+  •  TypeScript 5.9.2
+
+4.2  Nativo / periféricos
+-------------------------
+  •  expo-location 55.1.10 — permiso + geolocalización
+  •  expo-font 55.0.7 — carga de la fuente Inter
+  •  expo-splash-screen 55.0.21 — pantalla de arranque
+  •  expo-glass-effect 55.0.11 — efectos de blur nativos iOS
+  •  expo-symbols 55.0.8 — SF Symbols para iOS
+  •  expo-image 55.0.10 — imágenes optimizadas y cacheadas
+  •  expo-linking 55.0.15 — deep links con esquema `kombi://`
+  •  expo-web-browser 55.0.16 — apertura de enlaces externos
+  •  react-native-webview 13.16.0 — hospedaje del mapa en Android/iOS
+  •  react-native-gesture-handler 2.30.0 — gestos del bottom sheet
+  •  react-native-reanimated 4.2.1 + react-native-worklets 0.7.4 —
+     animaciones en el hilo de UI
+  •  react-native-screens 4.23.0 — navegación con vistas nativas
+  •  react-native-safe-area-context 5.6.2 — áreas seguras (notch)
+  •  @react-native-async-storage/async-storage 2.2.0 — persistencia local
+
+4.3  Backend / datos
+--------------------
+  •  Supabase (nube) — PostgreSQL 15 + Auth + PostGIS
+  •  @supabase/supabase-js 2.106.1
+  •  react-native-url-polyfill 3.0.0 — soporte de URL API en runtime nativo
+
+4.4  APIs externas
+------------------
+  •  Google Maps JavaScript API (render del mapa)
+  •  Google Directions API (cálculo de rutas siguiendo calles)
+  •  Google Places API (New) (autocompletar de lugares)
+
+4.5  Herramientas de desarrollo
+-------------------------------
+  •  EAS Build (Expo Application Services) — para generar APK Android
+  •  ESLint (via `expo lint`)
+  •  React Compiler (experimento activado)
+  •  Metro bundler (nativo) + Expo Web bundler (Webpack subyacente)
+
+
+
+================================================================================
+5.  ESTRUCTURA DEL PROYECTO
+================================================================================
+
+kombi/
+├── app.json                              # Config Expo (nombre, íconos, plugins)
+├── eas.json                              # Perfiles de build (preview, production)
+├── package.json                          # Deps y scripts npm
+├── tsconfig.json                         # Alias @/* → src/*
+├── global.css                            # CSS global (fuente Inter, tokens)
+│
+├── assets/
+│   └── images/
+│       ├── kombilogopngsquare.png        # Ícono cuadrado (app + adaptive)
+│       ├── kombilogosquare.ico           # Favicon web
+│       ├── kombilogo.png                 # Logo horizontal
+│       ├── splash-icon.png               # Ícono del splash
+│       └── android-icon-monochrome.png   # Ícono monocromático Android 13+
+│
+├── supabase/
+│   ├── seed.sql                          # Semilla de datos (empresas, rutas)
+│   └── migration_admin_combis.sql        # Migración: combis + RLS + admin
+│
+├── scripts/
+│   ├── generate-routes-sql.mjs           # Genera SQL desde JSON con Directions API
+│   └── reset-project.js                  # Utilidad de reset
+│
+└── src/
+    ├── app/                              # Rutas (expo-router file-based)
+    │   ├── _layout.tsx                   # Root layout (ThemeProvider, Stack)
+    │   ├── index.tsx                     # Home pasajero
+    │   ├── route-options.tsx             # Detalle de opciones de ruta
+    │   └── admin/
+    │       ├── _layout.tsx               # Layout admin nativo (mensaje "solo web")
+    │       ├── _layout.web.tsx           # Layout admin web (guard de sesión)
+    │       ├── login.tsx                 # Login nativo (stub)
+    │       ├── login.web.tsx             # Login admin (formulario Supabase Auth)
+    │       ├── index.tsx                 # Dashboard admin nativo (stub)
+    │       └── index.web.tsx             # Dashboard admin web (paneles + mapa)
+    │
+    ├── components/
+    │   ├── admin/
+    │   │   ├── admin-shell.tsx           # Design system: navbar, tokens, botones,
+    │   │   │                             #   modales, alerts
+    │   │   ├── admin-live-map.tsx        # Mapa vivo con hasta 5 rutas simuladas
+    │   │   ├── route-form.tsx            # Formulario compartido de rutas
+    │   │   └── panels/
+    │   │       ├── routes-list-panel.tsx # Panel lista + filtros
+    │   │       ├── route-form-panel.tsx  # Panel wrapper del formulario
+    │   │       └── combis-panel.tsx      # Panel de combis por ruta
+    │   ├── map/
+    │   │   ├── kombi-map.tsx             # Mapa (WebView en nativo)
+    │   │   ├── kombi-map.web.tsx         # Mapa (iframe en web)
+    │   │   └── map-html.ts               # HTML/JS embebido del mapa Google
+    │   ├── bottom-sheet.tsx              # Sheet inferior con snap points
+    │   ├── route-card.tsx                # Tarjeta de opción de ruta
+    │   ├── destination-picker.tsx        # Buscador de origen/destino
+    │   ├── hint-row.tsx                  # Sugerencias inline
+    │   ├── bus-visual.tsx                # Ícono estilizado del combi
+    │   ├── skeleton.tsx                  # Skeleton loaders animados
+    │   ├── animated-icon.tsx             # Íconos animados (native)
+    │   ├── animated-icon.web.tsx         # Íconos animados (web)
+    │   └── themed-text.tsx / themed-view.tsx
+    │
+    ├── constants/theme.ts                # Colores y tipografías centralizados
+    │
+    ├── data/
+    │   ├── types.ts                      # LatLng, Place, CombiRoute, Combi, RouteMatch
+    │   ├── routes-repository.ts          # Repo de rutas (con cache en memoria)
+    │   ├── combis-repository.ts          # Repo de combis
+    │   └── places.ts                     # Repo de lugares populares
+    │
+    ├── hooks/
+    │   ├── use-bus-simulation.ts         # Animación de una combi
+    │   ├── use-multi-bus-simulation.ts   # Animación de múltiples combis
+    │   ├── use-places-search.ts          # Autocompletar
+    │   ├── use-theme.ts / use-color-scheme.ts
+    │   └── use-color-scheme.web.ts
+    │
+    ├── lib/
+    │   ├── supabase.ts                   # Cliente Supabase con storage adaptativo
+    │   ├── web-styles.ts                 # Stub vacío (nativo)
+    │   └── web-styles.web.ts             # Inyección de CSS global (fuente, focus)
+    │
+    ├── state/
+    │   ├── auth-store.ts                 # Store de sesión Supabase
+    │   └── trip-store.ts                 # Store del viaje activo del pasajero
+    │
+    └── utils/
+        ├── geo.ts                        # Haversine, nearest point, arc distance
+        ├── route-matching.ts             # Algoritmo de scoring de rutas
+        ├── route-colors.ts               # Paleta accesible para líneas
+        ├── directions-service.ts         # Wrapper de Directions API
+        ├── places-service.ts             # Wrapper de Places API
+        ├── kml-parser.ts                 # Parser de archivos KML
+        ├── street-snap.ts                # Ajuste de polilínea a calles
+        └── search-history.ts             # Historial de búsquedas recientes
+
+
+
+================================================================================
+6.  BASE DE DATOS — MODELO, POSTGIS Y SEGURIDAD
+================================================================================
+
+6.1  Tablas principales
+-----------------------
+
+TABLA `empresas_transporte`
+  Descripción: catálogo de operadores de combi de Arequipa.
+    id_empresa      SERIAL PRIMARY KEY
+    nombre          VARCHAR(100) NOT NULL UNIQUE
+    (metadatos adicionales según semilla)
+
+TABLA `rutas`
+  Descripción: rutas de combi con geometría y estilo visual.
+    id_ruta             SERIAL PRIMARY KEY
+    codigo              VARCHAR(20)           -- ej. "L-3", "COT-B"
+    nombre              TEXT
+    id_empresa          FK → empresas_transporte
+    color_principal     VARCHAR(7)            -- HEX
+    color_secundario    VARCHAR(7)            -- HEX (antes "franja")
+    descripcion_visual  TEXT                  -- descripción textual del vehículo
+    tarifa              NUMERIC(4,2)          -- soles
+    recorrido           GEOMETRY(LINESTRING)  -- ← PostGIS: polilínea del recorrido
+    es_circular         BOOLEAN               -- circular vs lineal
+    velocidad_promedio  NUMERIC               -- km/h para ETA
+    activa              BOOLEAN
+
+TABLA `combis`  (creada en migration_admin_combis.sql)
+  Descripción: flota individual asignada a rutas.
+    id_combi    SERIAL PRIMARY KEY
+    id_ruta     FK → rutas ON DELETE CASCADE
+    placa       VARCHAR(20) NOT NULL UNIQUE
+    operativa   BOOLEAN DEFAULT TRUE
+    created_at  TIMESTAMPTZ DEFAULT NOW()
+  Índices:
+    idx_combis_ruta                    ON combis(id_ruta)
+    idx_combis_ruta_operativa          ON combis(id_ruta, operativa)
+
+6.2  PostGIS
+------------
+La extensión PostGIS aporta el tipo `GEOMETRY(LINESTRING)` usado en
+`rutas.recorrido`. Permite:
+  •  Almacenar la polilínea completa que sigue calles reales.
+  •  Consultas espaciales futuras (rutas cerca de un punto, intersecciones).
+  •  Serialización eficiente a GeoJSON para el frontend.
+
+6.3  Row Level Security (RLS)
+-----------------------------
+Todas las tablas relevantes tienen RLS habilitado. Las políticas son:
+
+  • LECTURA PÚBLICA (cualquier request con anon key):
+      "public read combis"    FOR SELECT USING (true)
+      "public read rutas"     FOR SELECT USING (true)
+      "public read empresas"  FOR SELECT USING (true)
+
+  • ESCRITURA SOLO ADMIN:
+      "admin write combis"   FOR ALL USING (public.is_admin())
+      "admin write rutas"    FOR ALL USING (public.is_admin())
+      "admin write empresas" FOR ALL USING (public.is_admin())
+
+Donde `public.is_admin()` es una función SQL:
+      SELECT COALESCE(
+        (auth.jwt() -> 'app_metadata' ->> 'role') = 'admin',
+        false
+      )
+
+Esta arquitectura significa que aunque un atacante extraiga la anon key del
+APK, solo podrá LEER datos públicos. Toda mutación requiere un JWT válido
+con `role='admin'` firmado por Supabase.
+
+6.4  Autenticación de admin
+---------------------------
+El usuario admin se crea manualmente en el dashboard de Supabase con
+`app_metadata.role='admin'`. El JWT emitido por Supabase Auth incluye
+ese claim, y las policies RLS lo verifican en cada mutación.
+
+Credenciales del proyecto (ejemplo semilla):
+  Email:    jpjocar.6@gmail.com
+  Role:     admin (asignado vía UPDATE auth.users SET raw_app_meta_data...)
+
+
+
+================================================================================
+7.  AUTENTICACIÓN Y AUTORIZACIÓN
+================================================================================
+
+7.1  Flujo del pasajero
+-----------------------
+  •  NO hay login. El cliente se instancia con la anon key.
+  •  Todos los reads pasan por las políticas de lectura pública.
+
+7.2  Flujo del admin
+--------------------
+  1.  Usuario ingresa a /admin/login.
+  2.  Formulario en `login.web.tsx` llama `supabase.auth.signInWithPassword`.
+  3.  Supabase devuelve un JWT (sesión) que se persiste en AsyncStorage
+      (localStorage en web).
+  4.  El layout `admin/_layout.web.tsx` chequea:
+        - Si NO hay sesión → redirige a /admin/login
+        - Si HAY sesión pero role ≠ admin → hace signOut y redirige
+        - Si HAY sesión y role = admin y está en /login → redirige a /admin
+  5.  Todas las mutaciones incluyen automáticamente el Authorization: Bearer
+      del cliente supabase-js. Las policies RLS verifican el JWT.
+
+7.3  Defensa en profundidad
+---------------------------
+Tres capas independientes:
+  (a) Guard de UI en `_layout.web.tsx` que decide qué renderizar.
+  (b) Verificación de `isAdmin` en el store `auth-store.ts` antes de mostrar
+      UI de acciones destructivas.
+  (c) Políticas RLS en el backend — la última línea de defensa. Aunque
+      alguien parchee el cliente, la BD rechaza el UPDATE/INSERT/DELETE.
+
+7.4  SSR y bootstrap
+--------------------
+Como el web usa `output: "static"`, no hay `window` durante el prerender.
+La llamada `authStore.bootstrap()` (que lee la sesión persistida) se hace
+dentro de un `useEffect` — solo en cliente. Durante la carga se muestra
+un splash blanco para evitar parpadeo del login cuando el admin ya está
+autenticado.
+
+
+
+================================================================================
+8.  APLICACIÓN DE PASAJERO (WEB + MÓVIL)
+================================================================================
+
+8.1  Rutas / screens
+--------------------
+  •  `/`               → Home (buscador de origen/destino)
+  •  `/route-options`  → Resultados y detalle del viaje
+
+8.2  Screen: Home (`src/app/index.tsx`)
+---------------------------------------
+Componentes visibles:
+  •  Header con logo Kombi.
+  •  Sección "Planifica tu viaje" con dos campos: Origen, Destino.
+  •  Componente `DestinationPicker` con autocompletar (Places API).
+  •  Botón "Buscar combis" (primary CTA).
+  •  Sección "Búsquedas recientes" (persistidas en AsyncStorage vía
+     `search-history.ts`).
+  •  Lista de "Lugares populares" (Plaza de Armas, Aeropuerto, etc.).
+  •  Botón discreto "Panel Admin" (acceso a /admin/login).
+
+Comportamiento:
+  •  Al enfocar un input, muestra sugerencias en tiempo real (debounce
+     ~250ms).
+  •  Al seleccionar un lugar, se guarda en `trip-store` y en el historial.
+  •  Botón "Buscar combis" navega a /route-options con parámetros
+     serializados.
+
+8.3  Screen: Route-options (`src/app/route-options.tsx`)
+-------------------------------------------------------
+Layout responsive:
+  •  MÓVIL: mapa fijo en la mitad superior (viewport-height 50vh),
+     bottom sheet con las opciones abajo (arrastrable a snap points).
+  •  ESCRITORIO: columna izquierda con mapa, columna derecha con lista.
+
+Contenido de las opciones:
+  Para cada `RouteMatch` (hasta 6, top 3 con highlight):
+    •  Código de la ruta (ej. "L-3") con color de fondo.
+    •  Nombre del recorrido.
+    •  Nombre del operador.
+    •  Descripción visual del vehículo (texto libre, ej. "cuerpo blanco
+       con franja azul y techo rojo").
+    •  Colores del combi renderizados como badges.
+    •  Costo del pasaje en soles.
+    •  ETA total en minutos.
+    •  Desglose: caminas Xm hasta subir · viajas Ym en combi · caminas Zm
+       al bajar.
+    •  Chip "Circular" o "Lineal" con tooltip explicativo al hover.
+    •  Chip de coincidencia (verde si el peatoneo total es < 500m,
+       amarillo si es medio, gris si es alto).
+
+Estados de la pantalla:
+  •  Loading: `RouteCardSkeleton` animado con Reanimated (shimmer).
+  •  Empty: mensaje "No encontramos combis cercanas" con sugerencia.
+  •  Error: mensaje + botón "Reintentar" que redispara la carga.
+
+Interacción con el mapa:
+  •  Al tocar una opción de ruta, la polilínea correspondiente se destaca
+     en el mapa y las demás se atenúan.
+  •  El mapa muestra origen (pin verde), destino (pin rojo) y punto de
+     abordaje / bajada calculado (círculo pulsante).
+
+8.4  Componente: DestinationPicker
+----------------------------------
+  •  Input con placeholder rotativo (ej. "Plaza de Armas", "Aeropuerto",
+     "Cerro Colorado").
+  •  Sugerencias combinadas:
+       - Búsquedas recientes (con ícono de reloj).
+       - Lugares populares seeded (con ícono de estrella).
+       - Resultados en vivo de Places API (con ícono de pin).
+  •  Filtrado de resultados a bounding box de Arequipa.
+
+8.5  Componente: KombiMap
+-------------------------
+  •  En web usa un `<iframe>` con `srcDoc=HTML embebido` que carga Google
+     Maps JS con `libraries=geometry`.
+  •  En nativo usa `<WebView>` con el mismo HTML.
+  •  El HTML expone `window.postMessage` bidireccional para:
+       - Recibir del padre: `setRoutes(...)`, `setOrigin(...)`,
+         `setDestination(...)`, `setHighlightedRoute(id)`.
+       - Emitir al padre: eventos de carga y click en marcador.
+
+8.6  Componente: BottomSheet
+----------------------------
+  •  Snap points dinámicos basados en el número de hints ("hugs content"):
+       height = 280 + (hintsCount * 22)
+  •  Gestos con react-native-gesture-handler + reanimated worklets para
+     60fps.
+  •  Backdrop con opacidad interpolada según posición.
+
+
+
+================================================================================
+9.  PANEL ADMINISTRATIVO (WEB)
+================================================================================
+
+9.1  Rutas
+----------
+  •  `/admin/login`  → formulario de login
+  •  `/admin`        → dashboard (paneles + mapa vivo)
+
+9.2  Estructura del dashboard
+-----------------------------
+El dashboard usa una máquina de estados para el panel activo (`panel.kind`):
+     'list'         → lista de rutas
+     'new-route'    → formulario de creación
+     'edit-route'   → formulario de edición
+     'combis'       → gestión de flota de una ruta
+
+Layout:
+  •  Navbar superior fija con logo KOMBI (wordmark con gradiente
+     teal→naranja) + pill "Panel Admin" + menú de usuario (logout).
+  •  Columna izquierda: mapa vivo `AdminLiveMap`.
+  •  Columna derecha: panel activo (uno de los 4 estados de arriba).
+  •  Layout responsive: en móvil el mapa se colapsa arriba y el panel
+     se apila abajo.
+
+9.3  Panel: Lista de rutas (`routes-list-panel.tsx`)
+---------------------------------------------------
+  •  Barra de búsqueda (filtra por código o nombre).
+  •  Filtro por empresa (dropdown).
+  •  Filtro por tipo (Circular / Lineal).
+  •  Ordenamiento por columna.
+  •  Cada fila muestra: código, nombre, empresa, tipo, activa/inactiva,
+     acciones (editar, ver combis, eliminar).
+  •  Tooltips en "Circular" y "Lineal" explicando la diferencia.
+  •  Botón CTA "Nueva ruta" en la esquina superior derecha.
+
+9.4  Panel: Formulario de ruta (`route-form.tsx`)
+------------------------------------------------
+Campos:
+  •  Código (requerido, único).
+  •  Nombre del recorrido.
+  •  Empresa (select de operadores existentes).
+  •  Color principal (color picker).
+  •  Color secundario.
+  •  Descripción visual (textarea).
+  •  Tarifa (input numérico).
+  •  Velocidad promedio (input numérico).
+  •  Tipo: Circular / Lineal (radio).
+  •  Upload de KML (drop zone + file input).
+  •  Preview del recorrido en el mapa una vez subido el KML.
+
+Comportamiento avanzado:
+  •  Validación de campos: onBlur (feedback temprano) + onSubmit
+     (verificación final).
+  •  Dirty state tracking: cuando hay cambios sin guardar, al intentar
+     salir del panel se muestra un ConfirmDialog "¿Descartar cambios?".
+  •  Warning nativo del navegador (`beforeunload`) si el usuario cierra
+     la pestaña con cambios pendientes.
+  •  Info box sobre KML: explica qué es y linkea a "cómo exportar desde
+     Google My Maps" con pasos numerados.
+
+Parseo de KML (`kml-parser.ts`):
+  •  Extrae la etiqueta <LineString><coordinates>.
+  •  Convierte a array de LatLng.
+  •  Ajusta la polilínea a calles reales con `street-snap.ts`
+     (usa Directions API en modo waypoints).
+
+9.5  Panel: Combis (`combis-panel.tsx`)
+--------------------------------------
+  •  Header con nombre y código de la ruta seleccionada.
+  •  Lista de placas asignadas a esa ruta.
+  •  Cada fila: placa + toggle "Operativa" + botón eliminar.
+  •  Input inline para agregar nueva placa.
+  •  Solo se muestran las combis con `operativa=true` en el mapa vivo.
+
+9.6  Mapa vivo (`admin-live-map.tsx`)
+------------------------------------
+  •  Muestra hasta 5 rutas simultáneamente (FIFO — si agregas una sexta,
+     sale la primera).
+  •  Cada ruta activa despliega:
+       - Su polilínea con el color secundario de la ruta.
+       - Una o más combis animadas siguiendo la polilínea a la velocidad
+         promedio configurada.
+  •  Simulación en cliente (no consume ancho de banda del backend) —
+     usa el hook `use-multi-bus-simulation.ts` que interpola posiciones
+     con `requestAnimationFrame`.
+  •  Toggle por ruta en la lista para activar/desactivar visualización.
+
+9.7  Alertas y confirmaciones
+-----------------------------
+  •  Alertas de éxito/error se muestran con `AdminAlert` (auto-dismiss a
+     los ~6 segundos para no obstruir la pantalla).
+  •  Acciones destructivas (eliminar ruta, eliminar combi) usan
+     `ConfirmDialog` (modal centrado con Portal DOM que escapa el
+     containing block del navbar con backdrop-filter).
+  •  Cambios sin guardar → confirmación al intentar navegar afuera.
+
+
+
+================================================================================
+10.  SISTEMA DE DISEÑO ("AdminTokens")
+================================================================================
+
+10.1  Tipografía
+----------------
+  •  Fuente principal: **Inter** (variable font).
+  •  Cargada vía Google Fonts en `web-styles.web.ts` con `<link rel=
+     preconnect>` para performance.
+  •  Aplica al pasajero web y al admin (unificación tipográfica).
+  •  Fallback stack: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto.
+  •  Pesos usados: 400 (regular), 500 (medium), 600 (semi-bold), 700
+     (bold), 900 (black, solo para el wordmark KOMBI).
+
+10.2  Paleta
+------------
+Colores base (WCAG AA compatible):
+  •  Ink (texto principal):    #0B1220
+  •  InkMuted (texto suave):   #4A5473
+  •  InkFaint (etiquetas):     #6E7692  (subido para pasar WCAG AA)
+  •  Bg (fondo app):           #F5F7FB
+  •  Bg-elev (tarjetas):       #FFFFFF
+  •  Divider:                  #E5E7EC
+  •  Brand teal:               #2BC4B4
+  •  Brand naranja:            #FF6A3D
+  •  Success:                  #16A34A
+  •  Warning:                  #F59E0B
+  •  Danger:                   #E11D48
+  •  Info:                     #2563EB
+
+10.3  Componentes tokens (admin-shell.tsx)
+------------------------------------------
+  •  AdminNavbar — barra superior fija con wordmark y menú.
+  •  AdminButton — variants: primary, secondary, ghost, danger; sizes:
+     sm, md, lg; con estados hover/focus/disabled y foco visible.
+  •  AdminAlert — bloque de mensaje con auto-dismiss.
+  •  ConfirmDialog — modal en Portal DOM.
+  •  AdminSection, AdminCard, AdminField — contenedores estilizados.
+
+10.4  Sombra, radios y espaciado
+--------------------------------
+  •  Radios: sm=6, md=10, lg=16, xl=24 (escala geométrica).
+  •  Sombras: capas de 3 niveles (subtle, soft, elevated) usando rgba
+     de #0B1220 para consistencia.
+  •  Espaciado: sistema de 4px (4, 8, 12, 16, 24, 32, 48, 64).
+
+10.5  Focus visible (accesibilidad)
+-----------------------------------
+CSS global inyecta:
+     :focus-visible {
+       outline: 2px solid var(--focus-ring);
+       outline-offset: 2px;
+       border-radius: 6px;
+     }
+Para navegación por teclado clara.
+
+10.6  Reset y normalización
+---------------------------
+CSS global (`web-styles.web.ts`) inyecta:
+  •  box-sizing: border-box global.
+  •  Reset de margin/padding.
+  •  Smooth scroll.
+  •  Font-smoothing (antialiased).
+  •  Keyframes para animaciones (shimmer, pulse, fadeIn).
+
+
+
+================================================================================
+11.  ALGORITMOS CLAVE — MATCHING Y ETA
+================================================================================
+
+11.1  Route matching (`utils/route-matching.ts`)
+-----------------------------------------------
+Función principal: `findRouteMatches(origin, destination, options)`
+
+Paso a paso:
+  1.  Para cada ruta activa, calcula el punto MÁS CERCANO de la polilínea
+      al origen (nearestPointWithArc) — este es el "boardPoint".
+  2.  Idem para el destino — este es el "exitPoint".
+  3.  Calcula la distancia a caminar:
+        walkToBoard   = haversine(origin, boardPoint)
+        walkFromExit  = haversine(exitPoint, destination)
+  4.  Descarta rutas donde walkToBoard + walkFromExit > umbral
+      (relajable si no hay opciones).
+  5.  Calcula distancia efectiva en combi:
+        Para rutas LINEALES: si exitPoint está upstream del boardPoint,
+        se descarta (el combi no da la vuelta al terminal).
+        Para rutas CIRCULARES: usa distancia de arco con wraparound
+        forward-only (una sola dirección).
+  6.  Calcula tiempos:
+        walkMin  = (walkToBoard + walkFromExit) / (WALKING_SPEED_MPS * 60)
+        busMin   = inBusDistance / (avgSpeedKmh * 1000 / 60)
+        waitMin  = estimado por operador (~5 min default)
+        totalEta = walkMin + busMin + waitMin
+  7.  Score de calidad:
+        score = f(walkMin, busMin, waitMin, directRatio)
+        (menor peatoneo y mayor cobertura del trayecto = mejor score)
+  8.  Ordena por score DESC.
+  9.  Retorna top-N.
+
+11.2  Geometría (`utils/geo.ts`)
+--------------------------------
+  •  haversine(a, b) — distancia entre dos coordenadas en metros.
+  •  cumulativeDistances(polyline) — precomputa el arco acumulado.
+  •  nearestPointWithArc(point, polyline, cum) — retorna el punto más
+     cercano proyectado y la distancia acumulada hasta ese punto.
+
+11.3  Snapping a calles (`street-snap.ts`)
+-----------------------------------------
+Cuando se importa un KML, los puntos suelen estar sobre el mapa pero no
+necesariamente sobre calles reales. La función divide la polilínea en
+segmentos manejables (~20 waypoints), llama a Directions API y reemplaza
+los tramos con la geometría "road-following" real.
+
+
+
+================================================================================
+12.  INTEGRACIONES EXTERNAS
+================================================================================
+
+12.1  Google Maps JavaScript API
+-------------------------------
+  •  Uso: renderizado del mapa embebido.
+  •  Key: hardcodeada en `src/components/map/map-html.ts` (debe estar
+     restringida por HTTP referrer + Android package).
+  •  Librería adicional: `geometry` (para computeDistanceBetween y
+     interpolación de rutas).
+
+12.2  Google Directions API
+--------------------------
+  •  Uso: convertir waypoints (KML) en polilínea real siguiendo calles.
+  •  Key: hardcodeada en `src/utils/directions-service.ts` (debe estar
+     restringida por Android package + SHA-1).
+
+12.3  Google Places API (New)
+----------------------------
+  •  Uso: autocompletar de direcciones y lugares.
+  •  Key: misma que Directions.
+  •  Sesgo geográfico por bounding box de Arequipa.
+
+12.4  Supabase JS Client
+-----------------------
+  •  Uso: acceso a BD, Auth, Realtime.
+  •  Storage adaptativo:
+       - Cliente (browser + native): AsyncStorage
+       - SSR / prerender: storage no-op para evitar `ReferenceError:
+         window is not defined`.
+
+12.5  Expo Location
+------------------
+  •  Uso: obtener coordenadas del usuario para pre-llenar el origen.
+  •  Permiso solicitado con mensaje en español (ver `app.json`).
+
+
+
+================================================================================
+13.  GESTIÓN DE ESTADO
+================================================================================
+
+Se optó por **NO usar Redux ni Zustand**. En su lugar se usa el pattern
+`useSyncExternalStore` (nativo de React 18+) que reduce dependencias
+externas y es ideal para stores pequeños.
+
+13.1  auth-store.ts
+-------------------
+Estado global:
+  {
+    session: Session | null,
+    isAdmin: boolean,
+    loading: boolean,
+    error: string | null,
+  }
+Acciones:
+  •  bootstrap()  — lee sesión persistida al iniciar el cliente.
+  •  signIn(email, password) — login vía Supabase Auth.
+  •  signOut() — cierra sesión y limpia store.
+Suscripción: `useAuthStore(selector)` con `useSyncExternalStore`.
+
+13.2  trip-store.ts
+-------------------
+Estado del viaje activo del pasajero:
+  {
+    origin: Place | null,
+    destination: Place | null,
+    matches: RouteMatch[],
+    highlightedRouteId: string | null,
+  }
+
+
+
+================================================================================
+14.  COMPONENTES REUTILIZABLES
+================================================================================
+
+Un inventario resumido:
+
+  •  BottomSheet         — sheet inferior con gestos y snap points.
+  •  RouteCard           — tarjeta de opción de ruta.
+  •  DestinationPicker   — buscador con sugerencias.
+  •  KombiMap            — abstracción de mapa cross-platform.
+  •  Skeleton            — placeholder animado (shimmer).
+  •  RouteCardSkeleton   — skeleton específico para RouteCard.
+  •  HintRow             — fila de sugerencia inline.
+  •  BusVisual           — dibujo estilizado del combi con colores.
+  •  AnimatedIcon        — íconos con animaciones platform-específicas.
+  •  AdminButton         — botón con variants.
+  •  AdminAlert          — mensaje con auto-dismiss.
+  •  ConfirmDialog       — modal en Portal DOM.
+  •  AdminNavbar         — barra superior.
+  •  ThemedText / ThemedView — respetan color scheme.
+
+
+
+================================================================================
+15.  ADAPTACIÓN MULTIPLATAFORMA (WEB / iOS / ANDROID)
+================================================================================
+
+15.1  Estrategia
+----------------
+Expo permite escribir código React Native que se compila a nativo
+(Android/iOS) y también a web (vía react-native-web). Cuando una
+implementación difiere entre plataformas, se usa el sufijo `.web.tsx` o
+`.native.tsx` y Metro/Webpack elige automáticamente.
+
+15.2  Casos en el proyecto
+--------------------------
+  •  kombi-map.tsx        + kombi-map.web.tsx        (WebView vs iframe)
+  •  animated-icon.tsx    + animated-icon.web.tsx    (Reanimated vs CSS)
+  •  admin/_layout.tsx    + admin/_layout.web.tsx    (stub vs guard)
+  •  admin/index.tsx      + admin/index.web.tsx      (stub vs dashboard)
+  •  admin/login.tsx      + admin/login.web.tsx      (stub vs form)
+  •  web-styles.ts        + web-styles.web.ts        (no-op vs CSS inject)
+  •  use-color-scheme.ts  + use-color-scheme.web.ts
+
+15.3  SSR (Server-Side Rendering estático)
+-----------------------------------------
+`web.output: "static"` genera HTML pre-rendered en build time. Esto:
+  •  Mejora SEO (Google puede indexar sin ejecutar JS).
+  •  Reduce el time-to-first-paint.
+  •  Requiere cuidado con APIs que no existen en Node (window,
+     localStorage, AsyncStorage). Se resuelve con:
+       - Detección `typeof window !== 'undefined'`.
+       - Bootstrap de stores en `useEffect`.
+       - Storage no-op en supabase.ts durante prerender.
+
+15.4  Diferencias intencionales por plataforma
+---------------------------------------------
+  •  Admin solo funciona en web. En nativo se muestra un mensaje
+     "Este panel solo está disponible en navegador".
+  •  Pasajero funciona idéntico en las 3 plataformas.
+
+
+
+================================================================================
+16.  BUILD, DESPLIEGUE Y APK
+================================================================================
+
+16.1  Web build
+---------------
+     npx expo export --platform web
+Genera `./dist` con HTML+CSS+JS estáticos. Se sube a cualquier servidor
+estático (nginx, Vercel, Netlify, S3+CloudFront, o el servidor OVH del
+proyecto).
+
+Para servir sobre IP sin dominio propio + habilitar HTTPS (requerido para
+`navigator.geolocation`):
+  •  Usar sslip.io: `<ip>.sslip.io` resuelve automáticamente.
+  •  Let's Encrypt vía certbot contra ese hostname.
+
+16.2  APK Android (para la demo pública)
+----------------------------------------
+Perfil `preview` en `eas.json`:
+  •  distribution: internal
+  •  android.buildType: apk
+
+Comandos:
+     npm install -g eas-cli
+     eas login
+     eas init
+     eas build --platform android --profile preview
+
+EAS genera el APK en la nube (~15-20 min) y devuelve un link de descarga.
+Se instala sideload en cualquier Android habilitando "fuentes desconocidas".
+
+16.3  Configuración app.json relevante
+--------------------------------------
+  •  name:          "Kombi"
+  •  slug:          "kombi"
+  •  version:       "1.0.0"
+  •  orientation:   "portrait"
+  •  package:       "com.kombi.demo"
+  •  scheme:        "kombi"
+  •  icon:          kombilogopngsquare.png
+  •  adaptiveIcon:  foreground=kombilogopngsquare, bg=#FFFFFF
+  •  favicon web:   kombilogosquare.ico
+  •  Splash screen: bg #FF6A3D, imagen splash-icon.png
+
+16.4  Titles (SEO + multi-tab UX)
+--------------------------------
+Cada ruta define un título descriptivo:
+  •  /                             → "Kombi — Combis en tiempo real de Arequipa"
+  •  /route-options                → "Opciones de ruta · Kombi"
+  •  /admin/login                  → "Iniciar sesión · Kombi Admin"
+  •  /admin (panel list)           → "Panel de rutas · Kombi Admin"
+  •  /admin (panel new-route)      → "Nueva ruta · Kombi Admin"
+  •  /admin (panel edit-route)     → "Editar ruta · Kombi Admin"
+  •  /admin (panel combis)         → "Combis · Kombi Admin"
+
+
+
+================================================================================
+17.  SEGURIDAD END-TO-END
+================================================================================
+
+17.1  Superficie de ataque
+--------------------------
+  •  APK descompilable → anon key + Google Maps keys expuestas.
+  •  Web bundle inspeccionable → mismo escenario.
+  •  Login admin → intento de fuerza bruta contra Supabase Auth.
+
+17.2  Mitigaciones aplicadas
+---------------------------
+  •  Anon key es pública por diseño. La BD está protegida por RLS: solo
+     lectura pública, escritura requiere JWT admin válido.
+  •  Google Maps keys DEBEN restringirse:
+       - Maps JS key → HTTP referrers específicos.
+       - Directions/Places key → Android app restriction con package
+         `com.kombi.demo` + SHA-1.
+       - API restrictions → solo las APIs que se usan.
+       - Quota limits en Google Cloud Console para evitar abuso.
+  •  Supabase Auth aplica rate limiting automáticamente en login.
+  •  Passwords se validan en el cliente (min length, tipo) pero la
+     verdad la impone el backend.
+  •  Todas las conexiones son HTTPS por defecto (Supabase, Google
+     Maps).
+
+17.3  Datos personales
+----------------------
+  •  Pasajero NO se registra → no hay datos personales almacenados.
+  •  Historial de búsquedas se guarda solo LOCALMENTE en AsyncStorage
+     del dispositivo, nunca sube al backend.
+  •  Coordenadas de ubicación se usan en runtime pero no se persisten.
+
+
+
+================================================================================
+18.  UX / UI — PRINCIPIOS GENERALES
+================================================================================
+
+Además de las heurísticas de Nielsen (sección 19), la aplicación aplica
+los siguientes principios de diseño ampliamente reconocidos:
+
+18.1  Gestalt
+-------------
+  •  PROXIMIDAD: los inputs de origen/destino están agrupados en una
+     misma tarjeta separada del CTA "Buscar combis" para señalar la
+     relación de datos vs. acción.
+  •  SIMILITUD: todos los botones primarios usan la misma paleta y
+     radio, todos los secundarios comparten estilo distinto — las
+     acciones destructivas rompen la similitud con rojo intencional.
+  •  CIERRE: las tarjetas de ruta tienen bordes redondeados y sombra
+     suave que las cierran visualmente como unidades independientes.
+  •  FIGURA/FONDO: el mapa como fondo con overlay del bottom sheet
+     genera jerarquía instantánea (contexto vs. acción).
+
+18.2  Ley de Fitts
+------------------
+Los CTAs primarios (Buscar combis, Guardar, Iniciar sesión) tienen:
+  •  Altura ≥ 44px (target táctil mínimo Apple/Google).
+  •  Ancho grande o full-width en móvil.
+  •  Posicionados en zonas de fácil alcance (parte inferior de bottom
+     sheet en móvil; a la derecha del formulario en escritorio).
+
+18.3  Ley de Hick
+-----------------
+El número de opciones se limita conscientemente:
+  •  Máximo 6 rutas mostradas al pasajero (con top-3 destacado).
+  •  Máximo 5 rutas en el mapa vivo admin (FIFO).
+  •  Home tiene UNA sola acción principal ("Buscar combis").
+
+18.4  Jerarquía tipográfica clara
+--------------------------------
+Tres niveles definidos:
+  •  Display / brand (900, 20-32px)
+  •  Título de sección (700, 18-24px)
+  •  Cuerpo (400/500, 14-16px)
+  •  Etiqueta / meta (500 uppercase, 11-12px, tracking amplio)
+
+18.5  Contraste WCAG AA
+----------------------
+  •  Ink #0B1220 sobre Bg #F5F7FB → contrast ratio 15+ ✓
+  •  InkMuted #4A5473 sobre Bg → 8+ ✓
+  •  InkFaint #6E7692 sobre Bg → 5+ ✓ (subido de #97A0BE para pasar AA)
+  •  Colores de estado tienen versiones tint/shade que garantizan AA.
+
+18.6  Accesibilidad por teclado
+------------------------------
+  •  `:focus-visible` estilos globales.
+  •  Orden de tab lógico en formularios.
+  •  Botones y links son elementos semánticos.
+
+18.7  Responsive design
+----------------------
+  •  Breakpoints principales: 640px (mobile→tablet), 1024px
+     (tablet→desktop).
+  •  Mobile-first en pasajero. En admin es desktop-first (uso profesional).
+  •  Mapa se colapsa arriba en móvil admin.
+
+18.8  Micro-interacciones
+------------------------
+  •  Skeleton loaders con shimmer al cargar datos.
+  •  Auto-dismiss de alertas con fade suave.
+  •  Bottom sheet con física de arrastre natural (spring).
+  •  Highlight de ruta activa con transición de opacidad.
+
+18.9  Progressive disclosure
+---------------------------
+  •  La descripción visual del combi (texto largo) solo se muestra en
+     el detalle, no en el listado inicial.
+  •  El info-box sobre KML se muestra solo cuando el usuario está en el
+     campo de upload.
+  •  Tooltips explican términos técnicos ("Circular", "Lineal") sin
+     saturar el listado.
+
+
+
+================================================================================
+19.  UX / UI — 10 HEURÍSTICAS DE NIELSEN (MAPEO EVIDENCIAL)
+================================================================================
+
+A continuación, cada heurística de Jakob Nielsen (Nielsen Norman Group)
+mapeada a evidencia concreta en el código y la interfaz de Kombi.
+
+--------------------------------------------------------------------------------
+H1.  VISIBILIDAD DEL ESTADO DEL SISTEMA
+     ("The system should always keep users informed about what is going
+      on, through appropriate feedback within reasonable time.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Skeleton loaders en `route-options.tsx` (`RouteCardSkeleton`) mientras
+     se cargan las opciones de ruta. El shimmer indica actividad, no
+     bloqueo.
+
+  •  Splash blanco en `admin/_layout.web.tsx` mientras se resuelve la
+     sesión persistida — evita parpadeo del login si ya estaba
+     autenticado.
+
+  •  `AdminAlert` con auto-dismiss (~6s) confirma acciones exitosas
+     ("Cambios guardados", "Combi agregada").
+
+  •  Spinner en botón "Iniciar sesión" durante la autenticación (estado
+     disabled + label "Iniciando sesión...").
+
+  •  Highlight visual de la ruta seleccionada en el mapa: las demás
+     polilíneas se atenúan a 30% de opacidad.
+
+  •  Los combis del mapa vivo se mueven en tiempo real (60fps con
+     reanimated) — el usuario ve el sistema "activo".
+
+  •  Título dinámico del navegador (`document.title`) cambia según el
+     panel del admin — refleja el estado navegacional actual.
+
+  •  Chip "Circular" o "Lineal" en cada tarjeta de ruta comunica el
+     tipo con feedback inmediato.
+
+--------------------------------------------------------------------------------
+H2.  COINCIDENCIA ENTRE EL SISTEMA Y EL MUNDO REAL
+     ("Speak the users' language, with words, phrases and concepts
+      familiar to the user, rather than system-oriented terms.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Toda la UI está en ESPAÑOL peruano coloquial:
+       - "Combis" (no "buses" ni "vehículos")
+       - "Buscar combis" (no "Query routes")
+       - "Panel Admin" (no "Dashboard")
+       - "Cambios guardados" (no "Update successful")
+
+  •  Terminología local: "placa", "operador", "recorrido", "tarifa en
+     soles" — vocabulario del transporte arequipeño.
+
+  •  Descripción visual del combi en lenguaje natural: "cuerpo blanco
+     con franja azul y techo rojo" — no un código de colores hex al
+     usuario.
+
+  •  Íconos con significado universal:
+       - 🚌 → combi
+       - 📍 → ubicación
+       - 🔍 → búsqueda
+       - 🕐 → tiempo estimado
+       - 💰 → tarifa
+
+  •  Metáfora del mapa físico: la app usa el mismo mapa Google que la
+     gente ya conoce de Google Maps — cero curva de aprendizaje.
+
+  •  Formato de tiempo: "15 min", "1h 20 min" (no "0:15:00" ni
+     "900 segundos").
+
+  •  Formato de distancia: "350 m" (no "0.35 km" ni "1148 ft").
+
+  •  Formato de moneda: "S/. 2.00" (símbolo local del sol peruano).
+
+--------------------------------------------------------------------------------
+H3.  CONTROL Y LIBERTAD DEL USUARIO
+     ("Users often perform actions by mistake. They need a clearly marked
+      'emergency exit' to leave the unwanted state.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Botón "Cancelar" en TODOS los formularios (nueva ruta, editar ruta,
+     agregar combi) claramente diferenciado del "Guardar".
+
+  •  ConfirmDialog al intentar salir con cambios sin guardar: opciones
+     "Descartar cambios" vs "Seguir editando".
+
+  •  Warning nativo del navegador (`beforeunload`) si el usuario cierra
+     la pestaña con cambios pendientes.
+
+  •  Botón "Volver" claro en `route-options.tsx` para regresar al home.
+
+  •  Modal de logout con confirmación — se puede cancelar.
+
+  •  Deshacer implícito: eliminar un combi o ruta requiere confirmación
+     explícita (ConfirmDialog) antes de commit.
+
+  •  El bottom sheet se puede cerrar arrastrando hacia abajo — gesto
+     natural de "salir".
+
+  •  Los toasts de éxito NO bloquean interacción — el usuario sigue
+     usando la app mientras se auto-dismissean.
+
+--------------------------------------------------------------------------------
+H4.  CONSISTENCIA Y ESTÁNDARES
+     ("Users should not have to wonder whether different words,
+      situations, or actions mean the same thing.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Sistema de diseño CENTRALIZADO en `admin-shell.tsx` (AdminTokens,
+     AdminButton, AdminAlert). Todos los botones del admin lucen igual.
+
+  •  Tipografía UNIFICADA (Inter) en pasajero y admin — antes solo estaba
+     en admin, se unificó.
+
+  •  Paleta consistente: verde=éxito, rojo=peligro, amarillo=alerta,
+     azul=info. Se respeta en TODA la app.
+
+  •  Ubicación estándar de acciones:
+       - CTA primario abajo o a la derecha.
+       - Cancelar a la izquierda o arriba.
+       - Cerrar (X) en esquina superior derecha del modal.
+
+  •  Iconografía coherente: mismo estilo de íconos (line-style, 24px)
+     en toda la app.
+
+  •  Nomenclatura consistente:
+       - "Ruta" (no "línea", no "recorrido") en toda la UI.
+       - "Combi" (no "microbús", no "vehículo").
+       - "Operador" (no "empresa", no "compañía") en el listado.
+
+  •  Format de fecha único: DD/MM/YYYY (estándar peruano).
+
+  •  Convenciones web: link subrayado azul, botón con fondo sólido,
+     input con borde y placeholder claro.
+
+  •  Naming pattern de títulos: "<Página> · Kombi [Admin]".
+
+--------------------------------------------------------------------------------
+H5.  PREVENCIÓN DE ERRORES
+     ("Even better than good error messages is a careful design which
+      prevents a problem from occurring in the first place.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Validación EN VIVO (onBlur) en formularios: cuando el usuario
+     abandona un campo con dato inválido, se marca en rojo con mensaje
+     explicativo — no espera a submit para avisar.
+
+  •  Input de código de ruta con constraint UNIQUE en BD — el frontend
+     verifica antes de enviar y muestra "Ya existe una ruta con ese
+     código".
+
+  •  Color pickers en lugar de inputs de texto para colores (evita HEX
+     malformado).
+
+  •  Tipo Circular/Lineal con radio buttons — no hay forma de dejar
+     ambos vacíos.
+
+  •  Confirmaciones DOBLES para acciones destructivas: ConfirmDialog
+     modal.
+
+  •  Warning `beforeunload` si hay cambios sin guardar.
+
+  •  Bottom sheet dinámico "hugs content" — imposible que el CTA quede
+     recortado por el viewport.
+
+  •  Auto-dismiss de alertas evita apilamiento y confusión visual.
+
+  •  El botón "Guardar" queda disabled hasta que hay cambios reales
+     (dirty state) — previene submits accidentales sin datos.
+
+  •  Bounding box de Places API acotado a Arequipa — evita que el
+     usuario seleccione un lugar de Lima por error.
+
+  •  Placeholder concreto en cada input: "Ej. L-3", "Ej. COTASA S.A."
+     — reduce ambigüedad.
+
+--------------------------------------------------------------------------------
+H6.  RECONOCIMIENTO ANTES QUE RECUERDO
+     ("Minimize the user's memory load by making objects, actions, and
+      options visible.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Sugerencias de búsquedas RECIENTES en el home — el usuario no
+     tiene que recordar qué buscó ayer.
+
+  •  Lugares POPULARES seeded (Plaza de Armas, Aeropuerto, Cerro
+     Colorado) — reducen input.
+
+  •  Autocompletar en TODOS los inputs de lugares (Places API en vivo).
+
+  •  Preview del recorrido en el mapa APENAS se sube el KML — el admin
+     no memoriza si el archivo era el correcto.
+
+  •  Preview de colores como badges visuales — no hay que recordar qué
+     hex es qué color.
+
+  •  Historial visible en el menú del admin: el listado de rutas
+     siempre está a un click de distancia.
+
+  •  Los formularios de edición vienen PRE-LLENADOS con los datos
+     actuales — no hay que recordar los valores previos.
+
+  •  Menú de usuario en el navbar muestra el EMAIL del admin — no
+     tiene que recordar con qué cuenta ingresó.
+
+  •  Tooltips en términos técnicos (Circular / Lineal) — el admin no
+     necesita memorizar qué significa cada uno.
+
+  •  Etiquetas descriptivas en botones ("Nueva ruta", "Ver combis")
+     — no íconos ambiguos aislados.
+
+--------------------------------------------------------------------------------
+H7.  FLEXIBILIDAD Y EFICIENCIA DE USO
+     ("Shortcuts may often speed up the interaction for the expert
+      user such that the design can cater to both inexperienced and
+      experienced users.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Filtros MÚLTIPLES en la lista de rutas (por empresa, por tipo,
+     por búsqueda de texto) — el admin experto los combina para
+     encontrar una ruta específica en segundos.
+
+  •  Enter para submitear formularios (Buscar combis, Login).
+
+  •  Escape para cerrar modales (comportamiento nativo del navegador
+     preservado).
+
+  •  Upload de KML por drag-and-drop O por click — dos rutas para el
+     mismo objetivo.
+
+  •  Toggle rápido de "Operativa" en la lista de combis sin abrir
+     detalle.
+
+  •  Máquina de estados del admin permite saltar entre paneles sin
+     recargar toda la vista.
+
+  •  Home tiene ruta de "power user": tocar directamente un lugar
+     popular ejecuta la búsqueda con un solo click.
+
+  •  Autocompletar con priorización de recientes — usuarios que
+     repiten viajes los encuentran instantáneamente.
+
+--------------------------------------------------------------------------------
+H8.  DISEÑO ESTÉTICO Y MINIMALISTA
+     ("Interfaces should not contain information which is irrelevant
+      or rarely needed.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Home con UNA sola tarea principal visible — buscar. Todo lo demás
+     es secundario.
+
+  •  Route-options con máximo 6 opciones — evita saturación cognitiva.
+
+  •  Bottom sheet muestra info esencial primero; el detalle se expande
+     al tocar.
+
+  •  Navbar admin: solo wordmark, pill "Panel Admin" y menú de usuario.
+     Se ELIMINÓ el badge cuadrado con la "K" para reducir peso visual
+     (era decorativo, aportaba poca información).
+
+  •  Paleta reducida a colores intencionales — sin gradientes gratuitos
+     ni decoraciones ornamentales.
+
+  •  Tipografía Inter (moderna, legible, sin serifas decorativas).
+
+  •  Iconografía consistente line-style, sin efectos 3D ni sombras.
+
+  •  Formularios: campos agrupados por relación, no en un solo bloque
+     largo.
+
+  •  Uso generoso de whitespace — no todo se aprieta al margen.
+
+  •  Colores del combi como BADGES pequeños en el listado, texto libre
+     solo en el detalle.
+
+--------------------------------------------------------------------------------
+H9.  AYUDAR A LOS USUARIOS A RECONOCER, DIAGNOSTICAR Y RECUPERARSE DE
+     ERRORES
+     ("Error messages should be expressed in plain language, precisely
+      indicate the problem, and constructively suggest a solution.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Mensajes de error en lenguaje natural, sin códigos técnicos:
+       - "Email o contraseña incorrectos" (no "Auth error 401")
+       - "No se pudieron cargar las rutas" (no "Network request failed")
+
+  •  Botón "Reintentar" en errores de carga (route-options loading
+     state).
+
+  •  Errores de validación de formulario indican qué campo y qué
+     regla se violó:
+       - "El código es requerido"
+       - "Ese código ya está en uso"
+       - "La tarifa debe ser mayor a 0"
+
+  •  Errores de KML explicativos:
+       - "El archivo no contiene una LineString válida"
+       - "Sugerencia: exportá el KML desde My Maps con formato clásico"
+
+  •  Info box de KML incluye pasos numerados para diagnosticar
+     problemas comunes: "1. Ir a My Maps → 2. Menú → 3. Exportar KML".
+
+  •  El listado admin muestra icono de estado (activa/inactiva) para
+     que el usuario diagnostique visualmente por qué una ruta no
+     aparece a los pasajeros.
+
+--------------------------------------------------------------------------------
+H10.  AYUDA Y DOCUMENTACIÓN
+      ("Even though it is better if the system can be used without
+       documentation, it may be necessary to provide help and
+       documentation.")
+--------------------------------------------------------------------------------
+
+Evidencia en Kombi:
+
+  •  Tooltips inline en términos técnicos (Circular/Lineal en cada
+     tarjeta de ruta): al hover se explica qué implica cada tipo.
+
+  •  Info box explicando qué es un archivo KML directamente en el
+     campo de upload, con link "cómo exportar desde My Maps" que abre
+     una lista de pasos:
+       1. Abrí Google My Maps
+       2. Menú de la capa → Exportar KML
+       3. Marcá "Sólo esta capa" → Descargar
+
+  •  Placeholders informativos en inputs: "Ej. L-3", "Ej. cuerpo blanco
+     con franja azul".
+
+  •  Descripción visual TEXTUAL del combi al pasajero — es una forma
+     de "help contextual" para reconocer el vehículo cuando llega.
+
+  •  Sugerencia inline cuando no se encuentran rutas: "Probá con un
+     origen o destino más cercano".
+
+  •  Splash indica el nombre "Kombi" durante el arranque — refuerza
+     identidad.
+
+  •  Los sub-labels (`<pill>Panel Admin</pill>`) contextualizan
+     inmediatamente al usuario en dónde está parado.
+
+
+
+================================================================================
+20.  RENDIMIENTO Y OPTIMIZACIONES
+================================================================================
+
+20.1  Bundle size
+-----------------
+  •  Web output estático → HTML+CSS+JS chunked por ruta.
+  •  React Compiler habilitado (experimental) → memoiza componentes
+     automáticamente.
+  •  Google Fonts con `preconnect` para reducir latencia DNS+TLS.
+
+20.2  Render performance
+-----------------------
+  •  Reanimated + Worklets: animaciones del mapa vivo a 60fps sin
+     bloquear el hilo JS.
+  •  Portals para modales — evita reflow de containers padres.
+  •  `useSyncExternalStore` con selectores atómicos — solo re-renderiza
+     lo que cambió.
+  •  Memoización de resultados de `findRouteMatches` con dependencias
+     estables.
+
+20.3  Datos
+-----------
+  •  Cache en memoria de rutas en `routes-repository.ts` (evita re-fetch
+     entre pantallas).
+  •  Debounce en autocompletar (250ms) reduce llamadas a Places API.
+  •  Bounding box en Places API — respuestas más pequeñas y relevantes.
+  •  Cliente supabase-js maneja pooling de conexiones automáticamente.
+
+20.4  Mapa
+---------
+  •  Google Maps JS carga async y defer.
+  •  Solo se cargan las librerías necesarias (`libraries=geometry`).
+  •  Polilíneas atenuadas usan opacity CSS (no re-render de canvas).
+
+20.5  Persistencia local
+-----------------------
+  •  AsyncStorage para sesión (rápido, asíncrono, no bloquea UI).
+  •  Historial de búsquedas con capacidad limitada (top-5 más recientes)
+     — no crece indefinidamente.
+
+
+
+================================================================================
+21.  LIMITACIONES ACTUALES Y ROADMAP
+================================================================================
+
+21.1  Limitaciones conocidas (v1.0)
+----------------------------------
+  •  Las combis en el mapa vivo son SIMULADAS (interpolación
+     matemática), no tracking real por GPS. En roadmap: integración con
+     dispositivos GPS a bordo o app conductor.
+
+  •  No hay reporte de incidencias por parte de pasajeros (combi tarda,
+     ruta cerrada, etc.).
+
+  •  No hay notificaciones push (llegada estimada, cambios de servicio).
+
+  •  Sin sistema de favoritos para rutas del pasajero.
+
+  •  Sin autenticación biométrica del admin.
+
+  •  Panel admin no funciona en móvil (por diseño — decisión de scope).
+
+  •  El ETA de espera es un estimado fijo por operador, no dinámico
+     según hora del día.
+
+  •  No hay integración con pagos (compra de pasaje digital).
+
+  •  Historial de búsquedas es LOCAL — no se sincroniza si el usuario
+     cambia de dispositivo (no hay cuenta que soporte esa sincronía
+     por diseño).
+
+21.2  Roadmap sugerido
+---------------------
+  Corto plazo (1-3 meses):
+    •  Tracking GPS real de combis vía app conductor.
+    •  Reportes ciudadanos (combi lleno, ruta cerrada, etc.).
+    •  Notificaciones push básicas.
+
+  Mediano plazo (3-6 meses):
+    •  Sistema de favoritos con cuenta opcional del pasajero.
+    •  ETAs dinámicos por hora del día (histórico).
+    •  Integración con billetera digital para pago de pasaje.
+
+  Largo plazo (6-12 meses):
+    •  App para conductores con métricas de servicio.
+    •  Analytics para operadores (rutas más usadas, horas pico).
+    •  Extensión a otras ciudades (Cusco, Trujillo, Puno).
+
+
+
+================================================================================
+22.  MÉTRICAS Y CIERRE
+================================================================================
+
+22.1  Volumen del código
+------------------------
+  •  Archivos TypeScript/TSX en src/: ~50
+  •  Archivos de configuración: ~5
+  •  Migraciones SQL: 2
+  •  Assets: 17 imágenes
+
+22.2  Cobertura funcional entregada
+----------------------------------
+  ✓  Búsqueda de rutas origen → destino
+  ✓  Autocompletar con Places API
+  ✓  Mapa con recorrido de ruta seleccionada
+  ✓  Detalle de opciones con ETA + costo + descripción del combi
+  ✓  Historial de búsquedas
+  ✓  Lugares populares seeded
+  ✓  Login admin con Supabase Auth + role check
+  ✓  CRUD completo de rutas
+  ✓  CRUD completo de combis (placa + operativa)
+  ✓  Upload KML con parseo y snap a calles
+  ✓  Preview de recorrido tras upload KML
+  ✓  Mapa vivo con hasta 5 rutas simultáneas
+  ✓  Filtros en lista de rutas
+  ✓  Confirmaciones para acciones destructivas
+  ✓  Auto-dismiss de alertas
+  ✓  Warning de cambios sin guardar
+  ✓  Skeleton loaders
+  ✓  Focus visible para accesibilidad
+  ✓  Contraste WCAG AA
+  ✓  Tooltips en términos técnicos
+  ✓  Botón "Reintentar" en errores de carga
+  ✓  Info box explicativo de KML
+  ✓  Sistema tipográfico unificado (Inter)
+  ✓  Web SSR estático
+  ✓  Build APK vía EAS Build
+  ✓  Íconos y favicon con logo cuadrado Kombi
+  ✓  Titles de página siguiendo mejores prácticas
+
+22.3  Cumplimiento de heurísticas
+--------------------------------
+  H1. Visibilidad del estado del sistema ................ CUMPLE ✓
+  H2. Coincidencia entre sistema y mundo real ........... CUMPLE ✓
+  H3. Control y libertad del usuario .................... CUMPLE ✓
+  H4. Consistencia y estándares ......................... CUMPLE ✓
+  H5. Prevención de errores ............................. CUMPLE ✓
+  H6. Reconocimiento antes que recuerdo ................. CUMPLE ✓
+  H7. Flexibilidad y eficiencia de uso .................. CUMPLE ✓
+  H8. Diseño estético y minimalista ..................... CUMPLE ✓
+  H9. Reconocer, diagnosticar y recuperarse de errores .. CUMPLE ✓
+  H10. Ayuda y documentación ............................ CUMPLE ✓
+
+
+================================================================================
+                                  FIN DEL INFORME
+================================================================================
