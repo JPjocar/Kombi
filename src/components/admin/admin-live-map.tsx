@@ -1,35 +1,63 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet } from 'react-native';
 
 import { KombiMap, type KombiMapHandle, type KombiMarker } from '@/components/map/kombi-map';
-import type { CombiRoute, LatLng } from '@/data/types';
-import { busMarkerId, useMultiBusSimulation } from '@/hooks/use-multi-bus-simulation';
+import { loadCombisByRoute } from '@/data/combis-repository';
+import type { Combi, CombiRoute, LatLng } from '@/data/types';
+import {
+  busMarkerIdForCombi,
+  useMultiBusSimulation,
+} from '@/hooks/use-multi-bus-simulation';
 import { contrastTextOn, pickRouteAccentColor } from '@/utils/route-colors';
 
 /**
- * Live map for the admin dashboard.
+ * Live map para el dashboard admin.
  *
- * Accepts a list of *active* routes (capped by the parent at 5) and:
- *   - draws each route's polyline in its identity colour
- *   - drops INICIO/FINAL/TERMINAL terminus markers per route
- *   - animates 3 buses along each polyline in real time
- *   - removes a route's polyline + buses cleanly when it leaves the list
+ * Cada ruta activa se dibuja con su polyline + terminus + N buses = combis
+ * operativas asignadas a esa ruta. Si una ruta no tiene combis operativas,
+ * la ruta se ve en el mapa pero sin buses.
  *
- * The polyline diff is imperative (upsertPolyline/removePolyline) because
- * the base KombiMap only exposes a single declarative `polyline` prop.
- * Bus markers go through the declarative `markers` array so the existing
- * diff layer handles add/remove without extra plumbing.
+ * `combisVersion` — contador que aumenta cada vez que el admin cambia
+ * combis; fuerza refetch para que el mapa refleje al instante.
+ *
+ * `previewPolyline` — recorrido temporal (KML recién parseado en el form
+ * de nueva ruta). Se dibuja punteado en color acento con mayor grosor
+ * para diferenciarlo de las rutas activas. El mapa hace fitTo automático
+ * cuando aparece.
  */
 export type AdminLiveMapProps = {
   activeRoutes: CombiRoute[];
+  combisVersion?: number;
+  previewPolyline?: LatLng[] | null;
 };
 
-export function AdminLiveMap({ activeRoutes }: AdminLiveMapProps) {
-  const mapRef = useRef<KombiMapHandle>(null);
-  const sims = useMultiBusSimulation(activeRoutes, mapRef);
+const PREVIEW_POLYLINE_ID = '__preview__';
+const PREVIEW_COLOR = '#4F52D6'; // AdminTokens.accent
 
-  // Imperative polyline sync. Tracks the set of ids we've drawn so we can
-  // remove ones that aren't active anymore without disturbing the rest.
+export function AdminLiveMap({ activeRoutes, combisVersion = 0, previewPolyline }: AdminLiveMapProps) {
+  const mapRef = useRef<KombiMapHandle>(null);
+  const [combisByRoute, setCombisByRoute] = useState<Record<string, Combi[]>>({});
+
+  // Fetch combis por cada ruta activa. Cuando cambia el set activo o el
+  // combisVersion (indica cambio del admin), se relanza el fetch.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const entries = await Promise.all(
+        activeRoutes.map(async (r) => [r.id, await loadCombisByRoute(r.id)] as const),
+      );
+      if (cancelled) return;
+      const next: Record<string, Combi[]> = {};
+      entries.forEach(([id, cs]) => (next[id] = cs));
+      setCombisByRoute(next);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRoutes, combisVersion]);
+
+  const sims = useMultiBusSimulation(activeRoutes, combisByRoute, mapRef);
+
   const drawnIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     const next = new Set(activeRoutes.map((r) => r.id));
@@ -46,8 +74,6 @@ export function AdminLiveMap({ activeRoutes }: AdminLiveMapProps) {
     drawnIdsRef.current = next;
   }, [activeRoutes]);
 
-  // Cleanup if the component unmounts: drop every polyline we drew so we
-  // don't leak google.maps.Polyline instances inside the WebView.
   useEffect(() => {
     const ids = drawnIdsRef.current;
     const handle = mapRef.current;
@@ -56,12 +82,10 @@ export function AdminLiveMap({ activeRoutes }: AdminLiveMapProps) {
     };
   }, []);
 
-  // Terminus + live bus markers for every active route. Origin/destination
-  // markers don't apply in admin (no trip).
   const markers = useMemo<KombiMarker[]>(() => {
     const out: KombiMarker[] = [];
     sims.forEach((sim) => {
-      const { route, buses } = sim;
+      const { route, buses, operativas } = sim;
       const poly = route.polyline;
       if (poly.length > 0) {
         if (route.isLoop) {
@@ -92,8 +116,10 @@ export function AdminLiveMap({ activeRoutes }: AdminLiveMapProps) {
         }
       }
       buses.forEach((b, i) => {
+        const combi = operativas[i];
+        if (!combi) return;
         out.push({
-          id: busMarkerId(route.id, i),
+          id: busMarkerIdForCombi(route.id, combi.id),
           location: b.lastPos,
           type: 'bus',
           color: route.colorPrincipal,
@@ -106,21 +132,31 @@ export function AdminLiveMap({ activeRoutes }: AdminLiveMapProps) {
     return out;
   }, [sims]);
 
-  // Re-frame the map to fit every active route's polyline whenever the
-  // active set changes. We don't refit on every bus tick (would jitter).
   useEffect(() => {
-    if (activeRoutes.length === 0) return;
+    if (activeRoutes.length === 0 && (!previewPolyline || previewPolyline.length === 0)) return;
     const pts: LatLng[] = [];
     activeRoutes.forEach((r) => pts.push(...r.polyline));
+    if (previewPolyline) pts.push(...previewPolyline);
     if (pts.length === 0) return;
     const t = setTimeout(() => mapRef.current?.fitTo(pts), 120);
     return () => clearTimeout(t);
-  }, [activeRoutes]);
+  }, [activeRoutes, previewPolyline]);
 
-  // KombiMap's outer View uses StyleSheet.absoluteFill so it positions
-  // itself against its nearest positioned ancestor — the admin's
-  // `mapWrapper` div which is `position: relative`. No extra wrapping
-  // View needed (and adding one would collapse to 0×0 here because the
-  // parent is a plain div, not a flex container).
+  // Preview polyline (KML del form de nueva ruta) — punteado, acento
+  // indigo, arriba de las rutas activas (zIndex alto).
+  useEffect(() => {
+    const handle = mapRef.current;
+    if (!handle) return;
+    if (previewPolyline && previewPolyline.length >= 2) {
+      handle.upsertPolyline(PREVIEW_POLYLINE_ID, previewPolyline, PREVIEW_COLOR, {
+        weight: 7,
+        dashed: true,
+        zIndex: 100,
+      });
+    } else {
+      handle.removePolyline(PREVIEW_POLYLINE_ID);
+    }
+  }, [previewPolyline]);
+
   return <KombiMap ref={mapRef} markers={markers} style={StyleSheet.absoluteFill} />;
 }

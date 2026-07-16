@@ -1,20 +1,38 @@
-import { router } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { AdminLiveMap } from '@/components/admin/admin-live-map';
+import {
+  AdminAlert,
+  AdminNavbar,
+  AdminTokens,
+  ConfirmDialog,
+  NAVBAR_HEIGHT_PX,
+} from '@/components/admin/admin-shell';
+import { CombisPanel } from '@/components/admin/panels/combis-panel';
+import { RouteFormPanel } from '@/components/admin/panels/route-form-panel';
+import { RoutesListPanel, type RouteRowVM } from '@/components/admin/panels/routes-list-panel';
+import { loadCombisByRoute } from '@/data/combis-repository';
 import { invalidateRoutesCache } from '@/data/routes-repository';
 import type { CombiRoute, LatLng } from '@/data/types';
 import { supabase } from '@/lib/supabase';
 
 /**
- * Admin dashboard for managing combi routes.
- * URL: /admin
+ * Workspace admin unificado.
  *
- * Shows aggregate stats, all registered routes in a sortable table, plus a
- * live map on the right. Click any row to show its polyline + 3 simulated
- * buses on the map. Up to 5 routes can be active at once — clicking a 6th
- * evicts the oldest one (FIFO), and clicking an already-active row
- * deactivates it (toggle).
+ * Layout fijo en dos columnas:
+ *   - IZQUIERDA (50vw): panel activo (lista / form / combis). Scroll propio.
+ *   - DERECHA  (50vw): mapa en vivo. Position fixed, no se mueve nunca.
+ *
+ * Panels intercambiables sin cambiar de URL — el mapa permanece visible en
+ * todo momento (feedback constante de qué rutas están activas).
+ *
+ * Nielsen aplicado:
+ *  - #1 Visibility: mapa siempre a la vista muestra el efecto de cada
+ *    cambio inmediatamente.
+ *  - #3 User control: "← Volver a rutas" en cada panel; toggle FIFO en
+ *    el mapa; el admin nunca se pierde en flujo modal.
+ *  - #4 Consistency: navbar glass fija arriba en todas las secciones.
+ *  - #8 Aesthetic: paleta cálida cohesiva; sin ruido; jerarquía clara.
  */
 
 const MAX_ACTIVE_ROUTES = 5;
@@ -27,57 +45,68 @@ type RouteRow = {
   color_franja: string | null;
   descripcion_visual: string | null;
   tarifa: number | string | null;
-  velocidad_kmh: number | string | null;
   es_circular: boolean | null;
   recorrido: { coordinates?: [number, number][] } | null;
   empresas_transporte: { nombre: string } | { nombre: string }[] | null;
 };
 
-type EnrichedRow = RouteRow & {
-  empresaName: string;
-  points: number;
-  combiRoute: CombiRoute;
-};
-
-type SortKey = 'codigo' | 'nombre_ruta' | 'empresa' | 'tarifa' | 'puntos';
+type Panel =
+  | { kind: 'list' }
+  | { kind: 'new-route' }
+  | { kind: 'edit-route'; routeId: number }
+  | { kind: 'combis'; routeId: number };
 
 export default function AdminDashboardWeb() {
   const [routes, setRoutes] = useState<RouteRow[]>([]);
-  const [empresaCount, setEmpresaCount] = useState(0);
+  const [combisByRoute, setCombisByRoute] = useState<Record<string, { total: number; operativas: number }>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState('');
-  const [sortKey, setSortKey] = useState<SortKey>('codigo');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [deletingId, setDeletingId] = useState<number | null>(null);
-
-  // FIFO list of route ids currently rendered on the live map.
   const [activeIds, setActiveIds] = useState<string[]>([]);
+  const [panel, setPanel] = useState<Panel>({ kind: 'list' });
+  const [flash, setFlash] = useState<string | null>(null);
+  // Contador que incrementa cuando el admin modifica combis, para que
+  // `AdminLiveMap` refetchee y refleje el cambio en el mapa.
+  const [combisVersion, setCombisVersion] = useState(0);
+  // Preview de recorrido: se llena cuando el admin sube un KML en el
+  // form de nueva/editar ruta. Se muestra punteado en el mapa.
+  const [previewPolyline, setPreviewPolyline] = useState<LatLng[] | null>(null);
+  // Confirmación modal para eliminación de ruta.
+  const [routeToDelete, setRouteToDelete] = useState<{ id: number; label: string } | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [rutasRes, empresasRes] = await Promise.all([
-        supabase
-          .from('rutas')
-          .select(
-            `id_ruta, codigo, nombre_ruta, color_hex, color_franja,
-             descripcion_visual, tarifa, velocidad_kmh, es_circular,
-             recorrido, empresas_transporte ( nombre )`,
-          )
-          .order('codigo'),
-        supabase
-          .from('empresas_transporte')
-          .select('id_empresa', { count: 'exact', head: true }),
-      ]);
-      if (rutasRes.error) throw rutasRes.error;
-      setRoutes((rutasRes.data ?? []) as unknown as RouteRow[]);
-      setEmpresaCount(empresasRes.count ?? 0);
-    } catch (e) {
-      setError(
-        `Error al cargar datos: ${(e as { message?: string })?.message ?? String(e)}`,
+      const { data, error: rutasErr } = await supabase
+        .from('rutas')
+        .select(
+          `id_ruta, codigo, nombre_ruta, color_hex, color_franja,
+           descripcion_visual, tarifa, es_circular,
+           recorrido, empresas_transporte ( nombre )`,
+        )
+        // Newest-first: id_ruta autoincrement → mayor id = creada más
+        // recientemente. Nueva ruta aparece arriba de todo.
+        .order('id_ruta', { ascending: false });
+      if (rutasErr) throw rutasErr;
+      const rows = (data ?? []) as unknown as RouteRow[];
+      setRoutes(rows);
+
+      // Refresh counters de combis en paralelo (no bloquea el render).
+      const combisEntries = await Promise.all(
+        rows.map(async (r) => {
+          const cs = await loadCombisByRoute(`route-${r.id_ruta}`);
+          return [
+            `route-${r.id_ruta}`,
+            { total: cs.length, operativas: cs.filter((c) => c.operativa).length },
+          ] as const;
+        }),
       );
+      const next: Record<string, { total: number; operativas: number }> = {};
+      combisEntries.forEach(([id, v]) => (next[id] = v));
+      setCombisByRoute(next);
+    } catch (e) {
+      setError(`Error al cargar datos: ${(e as { message?: string })?.message ?? String(e)}`);
     } finally {
       setLoading(false);
     }
@@ -87,29 +116,7 @@ export default function AdminDashboardWeb() {
     loadData();
   }, [loadData]);
 
-  const onDelete = async (id: number, label: string) => {
-    // eslint-disable-next-line no-alert
-    if (!window.confirm(`¿Eliminar la ruta "${label}"? Esta acción no se puede deshacer.`)) {
-      return;
-    }
-    setDeletingId(id);
-    try {
-      const { error: delErr } = await supabase.from('rutas').delete().eq('id_ruta', id);
-      if (delErr) throw delErr;
-      invalidateRoutesCache();
-      // Drop from active map state too — otherwise it would render a
-      // polyline pointing at a route that no longer exists.
-      setActiveIds((prev) => prev.filter((rid) => rid !== `route-${id}`));
-      await loadData();
-    } catch (e) {
-      // eslint-disable-next-line no-alert
-      window.alert(`Error al eliminar: ${(e as { message?: string })?.message ?? e}`);
-    } finally {
-      setDeletingId(null);
-    }
-  };
-
-  const enriched = useMemo<EnrichedRow[]>(
+  const routeVMs = useMemo<RouteRowVM[]>(
     () =>
       routes.map((r) => {
         const empresa = Array.isArray(r.empresas_transporte)
@@ -129,94 +136,55 @@ export default function AdminDashboardWeb() {
           colorFranja: r.color_franja ?? '#FFFFFF',
           descripcionVisual: r.descripcion_visual ?? undefined,
           fare: Number(r.tarifa ?? 1.3),
-          avgSpeedKmh: Number(r.velocidad_kmh ?? 22),
+          avgSpeedKmh: 22,
           isLoop: r.es_circular ?? false,
           polyline,
         };
+        const c = combisByRoute[combiRoute.id];
         return {
-          ...r,
+          id_ruta: r.id_ruta,
+          codigo: r.codigo,
+          nombre_ruta: r.nombre_ruta,
           empresaName: empresa ?? '—',
-          points: polyline.length,
+          tarifa: Number(r.tarifa ?? 1.3),
+          esCircular: r.es_circular ?? false,
+          colorPrincipal: r.color_hex ?? '#1F2A44',
+          colorFranja: r.color_franja ?? '#FFFFFF',
+          combisTotal: c?.total ?? 0,
+          combisOperativas: c?.operativas ?? 0,
           combiRoute,
         };
       }),
-    [routes],
+    [routes, combisByRoute],
   );
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return enriched;
-    return enriched.filter(
-      (r) =>
-        (r.codigo ?? '').toLowerCase().includes(q) ||
-        r.nombre_ruta.toLowerCase().includes(q) ||
-        r.empresaName.toLowerCase().includes(q),
-    );
-  }, [enriched, search]);
+  const routeById = useCallback(
+    (id: number) => routeVMs.find((r) => r.id_ruta === id) ?? null,
+    [routeVMs],
+  );
 
-  const sorted = useMemo(() => {
-    const arr = [...filtered];
-    arr.sort((a, b) => {
-      let av: string | number = '';
-      let bv: string | number = '';
-      switch (sortKey) {
-        case 'codigo':
-          av = a.codigo ?? '';
-          bv = b.codigo ?? '';
-          break;
-        case 'nombre_ruta':
-          av = a.nombre_ruta;
-          bv = b.nombre_ruta;
-          break;
-        case 'empresa':
-          av = a.empresaName;
-          bv = b.empresaName;
-          break;
-        case 'tarifa':
-          av = Number(a.tarifa ?? 0);
-          bv = Number(b.tarifa ?? 0);
-          break;
-        case 'puntos':
-          av = a.points;
-          bv = b.points;
-          break;
-      }
-      if (av < bv) return sortDir === 'asc' ? -1 : 1;
-      if (av > bv) return sortDir === 'asc' ? 1 : -1;
-      return 0;
-    });
-    return arr;
-  }, [filtered, sortKey, sortDir]);
+  const requestDelete = (id: number, label: string) => setRouteToDelete({ id, label });
 
-  const stats = useMemo(() => {
-    const totalRoutes = routes.length;
-    const totalPoints = enriched.reduce((s, r) => s + r.points, 0);
-    const avgFare =
-      totalRoutes > 0
-        ? routes.reduce((s, r) => s + Number(r.tarifa ?? 0), 0) / totalRoutes
-        : 0;
-    const circular = routes.filter((r) => r.es_circular).length;
-    return { totalRoutes, totalPoints, avgFare, circular };
-  }, [routes, enriched]);
-
-  const toggleSort = (key: SortKey) => {
-    if (sortKey === key) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setSortKey(key);
-      setSortDir('asc');
+  const confirmDelete = async () => {
+    if (!routeToDelete) return;
+    const { id, label } = routeToDelete;
+    setDeletingId(id);
+    try {
+      const { error: delErr } = await supabase.from('rutas').delete().eq('id_ruta', id);
+      if (delErr) throw delErr;
+      invalidateRoutesCache();
+      setActiveIds((prev) => prev.filter((rid) => rid !== `route-${id}`));
+      setFlash(`Ruta "${label}" eliminada.`);
+      setRouteToDelete(null);
+      await loadData();
+    } catch (e) {
+      // eslint-disable-next-line no-alert
+      window.alert(`Error al eliminar: ${(e as { message?: string })?.message ?? e}`);
+    } finally {
+      setDeletingId(null);
     }
   };
 
-  const sortArrow = (key: SortKey) =>
-    sortKey === key ? (sortDir === 'asc' ? ' ↑' : ' ↓') : '';
-
-  /**
-   * Toggle a route on the live map:
-   *   - already active → deactivate
-   *   - not active + under cap → activate
-   *   - not active + at cap (5) → activate AND evict the oldest one
-   */
   const toggleActive = useCallback((id: string) => {
     setActiveIds((prev) => {
       if (prev.includes(id)) return prev.filter((x) => x !== id);
@@ -226,627 +194,415 @@ export default function AdminDashboardWeb() {
     });
   }, []);
 
-  // Resolve activeIds → CombiRoute objects in toggle order. Skips ids
-  // whose underlying row was removed (e.g. just deleted).
-  const activeRoutes = useMemo<CombiRoute[]>(() => {
-    return activeIds
-      .map((id) => enriched.find((r) => r.combiRoute.id === id)?.combiRoute)
-      .filter((r): r is CombiRoute => !!r);
-  }, [activeIds, enriched]);
+  const activeRoutes = useMemo<CombiRoute[]>(
+    () =>
+      activeIds
+        .map((id) => routeVMs.find((r) => r.combiRoute.id === id)?.combiRoute)
+        .filter((r): r is CombiRoute => !!r),
+    [activeIds, routeVMs],
+  );
+
+  // Cuando el admin abre "Combis" de una ruta, la activamos en el mapa
+  // automáticamente. Feedback inmediato de qué ruta estamos gestionando.
+  const openCombis = (id: number) => {
+    setPanel({ kind: 'combis', routeId: id });
+    const routeId = `route-${id}`;
+    setActiveIds((prev) => (prev.includes(routeId) ? prev : (() => {
+      const next = [...prev, routeId];
+      if (next.length > MAX_ACTIVE_ROUTES) next.shift();
+      return next;
+    })()));
+  };
+
+  const backToList = () => setPanel({ kind: 'list' });
 
   return (
     <div style={S.page}>
-      <div style={S.container}>
-        <header style={S.header}>
-          <div>
-            <div style={S.brandLine}>
-              <span style={S.brandDot} />
-              <strong style={S.brandName}>Kombi</strong>
-              <span style={S.brandPill}>Admin</span>
-            </div>
-            <h1 style={S.h1}>Panel de rutas</h1>
-            <p style={S.subtitle}>
-              Gestiona el catálogo de rutas y observa las combis en tiempo real.
-            </p>
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button
-              type="button"
-              onClick={loadData}
-              style={{ ...S.btn, ...S.btnGhost }}
-              disabled={loading}>
-              {loading ? 'Cargando…' : '↻ Recargar'}
-            </button>
-            <button
-              type="button"
-              onClick={() => router.push('/admin/new-route' as never)}
-              style={{ ...S.btn, ...S.btnPrimary }}>
-              + Nueva ruta
-            </button>
-          </div>
-        </header>
+      <AdminNavbar />
 
-        {/* Stats */}
-        <section style={S.statsRow}>
-          <StatCard label="Rutas registradas" value={stats.totalRoutes} accent="#FF6A3D" />
-          <StatCard label="Empresas" value={empresaCount} accent="#2BC4B4" />
-          <StatCard
-            label="Tarifa promedio"
-            value={`S/ ${stats.avgFare.toFixed(2)}`}
-            accent="#F2C744"
-          />
-          <StatCard
-            label="Rutas circulares"
-            value={`${stats.circular} / ${stats.totalRoutes}`}
-            accent="#1F2A44"
-          />
-          <StatCard
-            label="Puntos totales"
-            value={stats.totalPoints.toLocaleString('es-PE')}
-            accent="#1E5AE6"
-          />
-        </section>
+      {/* Left column — panel activo */}
+      <main className="admin-left-col" style={S.leftCol}>
+        {flash && (
+          <AdminAlert kind="success" onDismiss={() => setFlash(null)}>
+            {flash}
+          </AdminAlert>
+        )}
+        {error && <AdminAlert kind="error">{error}</AdminAlert>}
 
-        {error && <div style={S.alertError}>{error}</div>}
+        {panel.kind === 'list' && (
+          <RoutesListPanel
+            routes={routeVMs}
+            activeIds={activeIds}
+            loading={loading}
+            deletingId={deletingId}
+            onToggleActive={toggleActive}
+            onOpenNew={() => setPanel({ kind: 'new-route' })}
+            onOpenEdit={(id) => setPanel({ kind: 'edit-route', routeId: id })}
+            onOpenCombis={openCombis}
+            onDelete={requestDelete}
+            onReload={loadData}
+          />
+        )}
 
-        {/* Two-column workspace: table left, live map right (sticky). */}
-        <div style={S.workspace}>
-          <section style={S.tableCol}>
-            <div style={S.toolbar}>
-              <input
-                placeholder="Buscar por código, nombre o empresa…"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                style={S.searchInput}
-              />
-              <span style={S.toolbarMeta}>
-                {sorted.length} de {routes.length} rutas
+        {panel.kind === 'new-route' && (
+          <RouteFormPanel
+            mode="create"
+            onPolylinePreview={(pts) => setPreviewPolyline(pts.length ? pts : null)}
+            onSuccess={(id) => {
+              invalidateRoutesCache();
+              setPreviewPolyline(null);
+              setFlash('Ruta creada. Ahora agrega su flota de combis.');
+              loadData().then(() => openCombis(id));
+            }}
+            onCancel={() => {
+              setPreviewPolyline(null);
+              backToList();
+            }}
+          />
+        )}
+
+        {panel.kind === 'edit-route' && (
+          <RouteFormPanel
+            mode="edit"
+            routeId={panel.routeId}
+            onPolylinePreview={(pts) => setPreviewPolyline(pts.length ? pts : null)}
+            onSuccess={() => {
+              invalidateRoutesCache();
+              setPreviewPolyline(null);
+              setFlash('Cambios guardados.');
+              loadData();
+              backToList();
+            }}
+            onCancel={() => {
+              setPreviewPolyline(null);
+              backToList();
+            }}
+            onDeleted={() => {
+              invalidateRoutesCache();
+              setPreviewPolyline(null);
+              const routeId = `route-${panel.routeId}`;
+              setActiveIds((prev) => prev.filter((rid) => rid !== routeId));
+              setFlash('Ruta eliminada.');
+              loadData();
+              backToList();
+            }}
+          />
+        )}
+
+        {panel.kind === 'combis' && (() => {
+          const row = routeById(panel.routeId);
+          if (!row) {
+            return (
+              <AdminAlert kind="error">
+                No encontramos esta ruta. Puede que haya sido eliminada.
+              </AdminAlert>
+            );
+          }
+          return (
+            <CombisPanel
+              route={row.combiRoute}
+              onBack={backToList}
+              onCombisChanged={() => {
+                setCombisVersion((v) => v + 1);
+                // Actualiza los contadores del listado sin refetch pesado.
+                loadCombisByRoute(row.combiRoute.id).then((cs) => {
+                  setCombisByRoute((prev) => ({
+                    ...prev,
+                    [row.combiRoute.id]: {
+                      total: cs.length,
+                      operativas: cs.filter((c) => c.operativa).length,
+                    },
+                  }));
+                });
+              }}
+            />
+          );
+        })()}
+      </main>
+
+      {/* Right column — mapa (position: fixed) */}
+      <aside className="admin-right-col" style={S.rightCol} aria-label="Mapa en vivo">
+        <div className="admin-map-canvas" style={S.mapCanvas}>
+          <AdminLiveMap
+            activeRoutes={activeRoutes}
+            combisVersion={combisVersion}
+            previewPolyline={previewPolyline}
+          />
+
+          {/* Overlay preview: badge cuando hay recorrido en preview */}
+          {previewPolyline && previewPolyline.length > 0 && (
+            <div style={S.previewBadge}>
+              <span style={S.previewBadgeDot} aria-hidden />
+              <span>
+                <strong>Preview</strong> · {previewPolyline.length} puntos del KML
               </span>
             </div>
+          )}
 
-            <section style={S.card}>
-              {loading && routes.length === 0 ? (
-                <div style={S.emptyState}>Cargando rutas…</div>
-              ) : sorted.length === 0 ? (
-                <div style={S.emptyState}>
-                  {search
-                    ? 'Ninguna ruta coincide con la búsqueda.'
-                    : 'Aún no hay rutas registradas.'}
-                </div>
-              ) : (
-                <div style={S.tableWrap}>
-                  <table style={S.table}>
-                    <thead>
-                      <tr style={S.headerRow}>
-                        <th style={{ ...S.th, width: 32 }} aria-label="Activa" />
-                        <th style={S.th} onClick={() => toggleSort('codigo')}>
-                          Código{sortArrow('codigo')}
-                        </th>
-                        <th style={S.th} onClick={() => toggleSort('nombre_ruta')}>
-                          Ruta{sortArrow('nombre_ruta')}
-                        </th>
-                        <th style={S.th} onClick={() => toggleSort('empresa')}>
-                          Empresa{sortArrow('empresa')}
-                        </th>
-                        <th style={{ ...S.th, textAlign: 'right' }} onClick={() => toggleSort('tarifa')}>
-                          Tarifa{sortArrow('tarifa')}
-                        </th>
-                        <th style={{ ...S.th, textAlign: 'right' }} onClick={() => toggleSort('puntos')}>
-                          Puntos{sortArrow('puntos')}
-                        </th>
-                        <th style={S.th}>Tipo</th>
-                        <th style={{ ...S.th, textAlign: 'right' }}>Acciones</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sorted.map((r) => {
-                        const isActive = activeIds.includes(r.combiRoute.id);
-                        return (
-                          <tr
-                            key={r.id_ruta}
-                            onClick={() => toggleActive(r.combiRoute.id)}
-                            style={{
-                              ...S.row,
-                              ...(isActive ? S.rowActive : null),
-                              cursor: 'pointer',
-                            }}>
-                            <td style={{ ...S.td, textAlign: 'center' }}>
-                              <ActiveDot active={isActive} accent={r.color_franja ?? '#FF6A3D'} />
-                            </td>
-                            <td style={S.td}>
-                              <CombiChip
-                                code={r.codigo ?? '—'}
-                                colorPrincipal={r.color_hex ?? '#FFFFFF'}
-                                colorFranja={r.color_franja ?? '#000000'}
-                              />
-                            </td>
-                            <td style={S.td}>
-                              <div style={{ fontWeight: 600 }}>{r.nombre_ruta}</div>
-                              {r.descripcion_visual && (
-                                <div style={S.descSmall}>{truncate(r.descripcion_visual, 80)}</div>
-                              )}
-                            </td>
-                            <td style={S.td}>{r.empresaName}</td>
-                            <td style={{ ...S.td, textAlign: 'right' }}>
-                              S/ {Number(r.tarifa ?? 0).toFixed(2)}
-                            </td>
-                            <td style={{ ...S.td, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-                              {r.points.toLocaleString('es-PE')}
-                            </td>
-                            <td style={S.td}>
-                              {r.es_circular ? (
-                                <span style={S.tagLoop}>↻ Circular</span>
-                              ) : (
-                                <span style={S.tagLinear}>↑ Lineal</span>
-                              )}
-                            </td>
-                            <td
-                              style={{ ...S.td, textAlign: 'right', whiteSpace: 'nowrap' }}
-                              onClick={(e) => e.stopPropagation()}>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  router.push(
-                                    `/admin/edit-route/${r.id_ruta}` as never,
-                                  )
-                                }
-                                style={{ ...S.btnSm, ...S.btnGhost }}>
-                                Editar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onDelete(r.id_ruta, r.nombre_ruta)}
-                                disabled={deletingId === r.id_ruta}
-                                style={{
-                                  ...S.btnSm,
-                                  ...S.btnDanger,
-                                  marginLeft: 6,
-                                  opacity: deletingId === r.id_ruta ? 0.6 : 1,
-                                }}>
-                                {deletingId === r.id_ruta ? '…' : 'Eliminar'}
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </section>
-
-          <aside style={S.mapCol}>
-            <div style={S.mapHeaderRow}>
-              <div>
-                <div style={S.mapTitle}>Mapa en vivo</div>
-                <div style={S.mapSubtitle}>
-                  {activeRoutes.length === 0
-                    ? 'Toca una fila para verla en el mapa'
-                    : `${activeRoutes.length} de ${MAX_ACTIVE_ROUTES} rutas activas`}
-                </div>
-              </div>
+          {/* Overlay superior: chips de rutas activas + status */}
+          <div style={S.mapOverlayTop}>
+            <div style={S.mapStatus}>
+              <span style={S.mapStatusIcon} aria-hidden>●</span>
+              <span>
+                {activeRoutes.length === 0
+                  ? 'Sin rutas activas'
+                  : `${activeRoutes.length} de ${MAX_ACTIVE_ROUTES} rutas activas`}
+              </span>
               {activeIds.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setActiveIds([])}
-                  style={{ ...S.btnSm, ...S.btnGhost }}>
+                  style={S.mapClearBtn}>
                   Limpiar
                 </button>
               )}
             </div>
-
             {activeRoutes.length > 0 && (
-              <div style={S.activeChipsRow}>
+              <div style={S.mapChipsRow}>
                 {activeRoutes.map((route) => (
                   <button
                     key={route.id}
                     type="button"
                     onClick={() => toggleActive(route.id)}
                     style={{
-                      ...S.activeChip,
+                      ...S.mapChip,
                       borderColor: route.colorFranja,
                     }}
                     aria-label={`Quitar ${route.code} del mapa`}>
                     <span
                       style={{
-                        ...S.activeChipDot,
+                        ...S.mapChipDot,
                         background: route.colorPrincipal,
-                        border: `2px solid ${route.colorFranja}`,
+                        borderStyle: 'solid',
+                        borderWidth: 2,
+                        borderColor: route.colorFranja,
                       }}
                     />
-                    <span style={S.activeChipLabel}>{route.code}</span>
-                    <span style={S.activeChipClose}>×</span>
+                    <span style={S.mapChipLabel}>{route.code}</span>
+                    <span style={S.mapChipClose}>×</span>
                   </button>
                 ))}
               </div>
             )}
+          </div>
 
-            <div style={S.mapWrapper}>
-              {activeRoutes.length === 0 ? (
-                <div style={S.mapEmpty}>
-                  <div style={S.mapEmptyIcon}>🚐</div>
-                  <div style={S.mapEmptyTitle}>Sin rutas activas</div>
-                  <div style={S.mapEmptyHint}>
-                    Haz click en cualquier fila de la tabla para ver su recorrido
-                    y sus combis simuladas en tiempo real. Puedes activar hasta{' '}
-                    {MAX_ACTIVE_ROUTES} al mismo tiempo.
-                  </div>
+          {/* Overlay central: hint cuando no hay rutas activas ni preview */}
+          {activeRoutes.length === 0 && (!previewPolyline || previewPolyline.length === 0) && (
+            <div style={S.mapEmptyOverlay}>
+              <div style={S.mapEmptyCard}>
+                <div style={S.mapEmptyIcon}>🗺️</div>
+                <div style={S.mapEmptyTitle}>Selecciona una ruta</div>
+                <div style={S.mapEmptyHint}>
+                  Haz click en cualquier tarjeta de la lista para verla en el mapa.
+                  Puedes mantener hasta {MAX_ACTIVE_ROUTES} rutas al mismo tiempo.
                 </div>
-              ) : (
-                <AdminLiveMap activeRoutes={activeRoutes} />
-              )}
+              </div>
             </div>
-          </aside>
+          )}
         </div>
+      </aside>
 
-        <footer style={S.footer}>
-          <span>Datos servidos desde Supabase · PostGIS LineString geometries</span>
-        </footer>
-      </div>
+      <ConfirmDialog
+        open={!!routeToDelete}
+        title="Eliminar ruta permanentemente"
+        description={
+          routeToDelete && (
+            <>
+              Vas a eliminar <strong>{routeToDelete.label}</strong>. También se borrarán
+              todas las combis asignadas a esta ruta.
+              <br />
+              <br />
+              Esta acción no se puede deshacer.
+            </>
+          )
+        }
+        confirmLabel="Eliminar ruta"
+        cancelLabel="Cancelar"
+        kind="danger"
+        busy={deletingId !== null}
+        onConfirm={confirmDelete}
+        onCancel={() => setRouteToDelete(null)}
+      />
     </div>
   );
 }
-
-// -------- Components --------
-
-function StatCard({
-  label,
-  value,
-  accent,
-}: {
-  label: string;
-  value: number | string;
-  accent: string;
-}) {
-  return (
-    <div style={S.statCard}>
-      <div style={{ ...S.statAccent, background: accent }} />
-      <div style={S.statContent}>
-        <div style={S.statValue}>{value}</div>
-        <div style={S.statLabel}>{label}</div>
-      </div>
-    </div>
-  );
-}
-
-function ActiveDot({ active, accent }: { active: boolean; accent: string }) {
-  return (
-    <span
-      style={{
-        display: 'inline-block',
-        width: 10,
-        height: 10,
-        borderRadius: 5,
-        background: active ? accent : 'transparent',
-        border: `2px solid ${active ? accent : '#CBD2DE'}`,
-        boxShadow: active ? `0 0 0 3px ${hexToRgba(accent, 0.18)}` : 'none',
-        transition: 'all 0.15s',
-      }}
-    />
-  );
-}
-
-function CombiChip({
-  code,
-  colorPrincipal,
-  colorFranja,
-}: {
-  code: string;
-  colorPrincipal: string;
-  colorFranja: string;
-}) {
-  const fg = isLight(colorFranja) ? '#0F1623' : '#FFFFFF';
-  return (
-    <div
-      style={{
-        ...S.combiChip,
-        background: colorPrincipal,
-        border: `1px solid ${isLight(colorPrincipal) ? '#E3E7F0' : 'transparent'}`,
-      }}>
-      <div style={{ ...S.combiStripe, background: colorFranja }}>
-        <span style={{ color: fg, fontSize: 11, fontWeight: 800, letterSpacing: 0.4 }}>
-          {code}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-function isLight(hex: string): boolean {
-  const c = hex.replace('#', '');
-  if (c.length < 6) return true;
-  const r = parseInt(c.substring(0, 2), 16);
-  const g = parseInt(c.substring(2, 4), 16);
-  const b = parseInt(c.substring(4, 6), 16);
-  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.6;
-}
-
-function hexToRgba(hex: string, alpha: number): string {
-  const c = hex.replace('#', '');
-  if (c.length < 6) return hex;
-  const r = parseInt(c.substring(0, 2), 16);
-  const g = parseInt(c.substring(2, 4), 16);
-  const b = parseInt(c.substring(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
-function truncate(s: string, n: number): string {
-  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
-}
-
-// -------- Styles --------
 
 const S: Record<string, React.CSSProperties> = {
   page: {
-    // expo-router on web wraps each screen in a flex container with
-    // overflow: hidden. Without an explicit scroll container here the
-    // dashboard would just clip. Making the page itself the scroll root
-    // also gives `position: sticky` on the map column a proper scrolling
-    // ancestor to anchor against.
+    // expo-router en web envuelve cada pantalla en un contenedor con
+    // overflow: hidden. Sin height + overflowY explícitos acá, el
+    // contenido de la columna izquierda queda recortado y sin scroll.
+    // El navbar y rightCol son position: fixed → siguen anclados al
+    // viewport aunque este div sea el scroll container.
     height: '100vh',
     overflowY: 'auto',
-    background: '#F5F7FB',
-    padding: '32px 24px',
-    fontFamily:
-      '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+    background: AdminTokens.pageBg,
   },
-  container: {
-    maxWidth: 1400,
-    margin: '0 auto',
+  leftCol: {
+    // box-sizing: border-box para que el padding NO se sume al width 50vw.
+    // Sin esto, el <main> (que hereda content-box por default en HTML)
+    // ocuparía 50vw + 60px y taparía parte del mapa fijo.
+    boxSizing: 'border-box',
+    width: '50vw',
+    minHeight: `calc(100vh - ${NAVBAR_HEIGHT_PX}px)`,
+    padding: `${NAVBAR_HEIGHT_PX + 24}px 28px 40px 32px`,
     display: 'flex',
     flexDirection: 'column',
-    gap: 20,
-  },
-  header: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
     gap: 16,
-    flexWrap: 'wrap',
+    color: AdminTokens.ink,
   },
-  brandLine: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 },
-  brandDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    background: '#FF6A3D',
-    display: 'inline-block',
-  },
-  brandName: { fontSize: 14, letterSpacing: 0.4, color: '#0F1623' },
-  brandPill: {
-    background: '#1F2A44',
-    color: '#FFFFFF',
-    fontSize: 10,
-    padding: '2px 8px',
-    borderRadius: 999,
-    fontWeight: 700,
-    letterSpacing: 0.5,
-    textTransform: 'uppercase',
-  },
-  h1: { margin: 0, fontSize: 26, fontWeight: 800, color: '#0F1623' },
-  subtitle: { margin: '4px 0 0', color: '#5A6478', fontSize: 13 },
-  statsRow: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-    gap: 12,
-  },
-  statCard: {
-    background: '#FFFFFF',
-    borderRadius: 14,
-    boxShadow: '0 4px 14px rgba(15, 22, 35, 0.05)',
-    display: 'flex',
-    overflow: 'hidden',
-    minHeight: 80,
-  },
-  statAccent: { width: 4 },
-  statContent: { padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 4 },
-  statValue: { fontSize: 24, fontWeight: 800, color: '#0F1623' },
-  statLabel: { fontSize: 12, color: '#5A6478', fontWeight: 600 },
-  workspace: {
-    display: 'grid',
-    gridTemplateColumns: 'minmax(0, 1.05fr) minmax(0, 1fr)',
-    gap: 16,
-    alignItems: 'start',
-  },
-  tableCol: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 12,
-    minWidth: 0,
-  },
-  toolbar: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 12,
-    flexWrap: 'wrap',
-  },
-  searchInput: {
-    flex: 1,
-    minWidth: 240,
-    border: '1px solid #E3E7F0',
-    borderRadius: 12,
-    padding: '10px 14px',
-    fontSize: 14,
-    outline: 'none',
-    background: '#FFFFFF',
-  },
-  toolbarMeta: { fontSize: 12, color: '#5A6478', fontWeight: 600 },
-  alertError: {
-    padding: '12px 16px',
-    borderRadius: 12,
-    background: 'rgba(231, 76, 94, 0.1)',
-    color: '#B0273E',
-    fontSize: 14,
-    fontWeight: 600,
-  },
-  card: {
-    background: '#FFFFFF',
-    borderRadius: 16,
-    boxShadow: '0 6px 20px rgba(15, 22, 35, 0.06)',
-    overflow: 'hidden',
-  },
-  emptyState: { padding: 60, textAlign: 'center', color: '#94A0B5', fontSize: 14 },
-  tableWrap: { overflowX: 'auto' },
-  table: { width: '100%', borderCollapse: 'collapse', fontSize: 14 },
-  headerRow: { background: '#FAFBFD' },
-  th: {
-    textAlign: 'left',
-    padding: '14px 16px',
-    fontSize: 12,
-    fontWeight: 700,
-    color: '#5A6478',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-    cursor: 'pointer',
-    userSelect: 'none' as React.CSSProperties['userSelect'],
-    borderBottom: '1px solid #E3E7F0',
-  },
-  row: { borderBottom: '1px solid #F4F6FB', transition: 'background 0.12s' },
-  rowActive: { background: 'rgba(255, 106, 61, 0.06)' },
-  td: { padding: '14px 16px', color: '#0F1623', verticalAlign: 'middle' },
-  descSmall: { fontSize: 12, color: '#94A0B5', marginTop: 2 },
-  combiChip: {
-    width: 64,
-    height: 36,
-    borderRadius: 10,
-    position: 'relative',
-    overflow: 'hidden',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    boxShadow: '0 2px 6px rgba(15, 22, 35, 0.1)',
-  },
-  combiStripe: {
-    position: 'absolute',
-    left: 0,
+  rightCol: {
+    // Sin padding — el mapa va flush a los bordes del navegador (top,
+    // right, bottom) y contra el borde izquierdo del leftCol.
+    position: 'fixed',
+    top: NAVBAR_HEIGHT_PX,
     right: 0,
-    height: 12,
-    top: '50%',
-    transform: 'translateY(-50%)',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
+    width: '50vw',
+    height: `calc(100vh - ${NAVBAR_HEIGHT_PX}px)`,
+    boxSizing: 'border-box',
   },
-  tagLoop: {
-    background: 'rgba(43, 196, 180, 0.13)',
-    color: '#0F8A7F',
-    padding: '4px 10px',
-    borderRadius: 999,
-    fontSize: 11,
-    fontWeight: 700,
+  mapCanvas: {
+    position: 'relative',
+    width: '100%',
+    height: '100%',
+    overflow: 'hidden',
+    background: '#F5F7FB',
+    // Separación visual sutil del panel izquierdo. Sin sombra ni radius
+    // para que el mapa se sienta parte del navegador, no una card.
+    borderLeftStyle: 'solid',
+    borderLeftWidth: 1,
+    borderLeftColor: 'rgba(255, 255, 255, 0.6)',
   },
-  tagLinear: {
-    background: '#F4F6FB',
-    color: '#5A6478',
-    padding: '4px 10px',
-    borderRadius: 999,
-    fontSize: 11,
-    fontWeight: 700,
-  },
-  btn: {
-    border: 'none',
-    padding: '10px 16px',
-    borderRadius: 10,
-    fontSize: 13,
-    fontWeight: 700,
-    cursor: 'pointer',
-    transition: 'opacity 0.15s',
-  },
-  btnSm: {
-    border: 'none',
-    padding: '6px 12px',
-    borderRadius: 8,
-    fontSize: 12,
-    fontWeight: 700,
-    cursor: 'pointer',
-    transition: 'opacity 0.15s',
-  },
-  btnPrimary: { background: '#FF6A3D', color: '#FFFFFF' },
-  btnGhost: { background: '#F4F6FB', color: '#0F1623' },
-  btnDanger: { background: 'rgba(231, 76, 94, 0.13)', color: '#B0273E' },
-  mapCol: {
-    position: 'sticky',
-    top: 16,
+  mapOverlayTop: {
+    position: 'absolute',
+    top: 12,
+    left: 12,
+    right: 12,
+    zIndex: 5,
     display: 'flex',
     flexDirection: 'column',
-    gap: 12,
-    minWidth: 0,
-  },
-  mapHeaderRow: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'flex-end',
-    gap: 12,
-  },
-  mapTitle: { fontSize: 16, fontWeight: 800, color: '#0F1623' },
-  mapSubtitle: { fontSize: 12, color: '#5A6478', marginTop: 2 },
-  activeChipsRow: {
-    display: 'flex',
-    flexWrap: 'wrap',
     gap: 8,
+    alignItems: 'flex-start',
   },
-  activeChip: {
+  mapStatus: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 8,
-    padding: '4px 8px 4px 4px',
+    padding: '7px 14px',
     borderRadius: 999,
-    border: '2px solid',
-    background: '#FFFFFF',
-    cursor: 'pointer',
+    background: AdminTokens.glassBgStrong,
+    backdropFilter: 'blur(12px) saturate(180%)',
+    WebkitBackdropFilter: 'blur(12px) saturate(180%)',
     fontSize: 12,
     fontWeight: 700,
-    color: '#0F1623',
-    boxShadow: '0 2px 6px rgba(15, 22, 35, 0.05)',
+    color: AdminTokens.ink,
+    borderStyle: 'solid',
+    borderWidth: 1,
+    borderColor: AdminTokens.glassBorder,
+    boxShadow: '0 6px 20px rgba(20, 31, 58, 0.10)',
   },
-  activeChipDot: {
-    width: 16,
-    height: 16,
-    borderRadius: 8,
+  mapStatusIcon: { color: AdminTokens.primary, fontSize: 10 },
+  mapClearBtn: {
+    marginLeft: 6,
+    background: 'transparent',
+    borderStyle: 'solid',
+    borderWidth: 0,
+    borderColor: 'transparent',
+    color: AdminTokens.primary,
+    fontSize: 12,
+    fontWeight: 800,
+    cursor: 'pointer',
+    padding: 0,
+  },
+  mapChipsRow: { display: 'flex', flexWrap: 'wrap', gap: 6 },
+  mapChip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    padding: '3px 8px 3px 4px',
+    borderRadius: 999,
+    borderStyle: 'solid',
+    borderWidth: 2,
+    background: AdminTokens.glassBgStrong,
+    backdropFilter: 'blur(12px)',
+    WebkitBackdropFilter: 'blur(12px)',
+    cursor: 'pointer',
+    fontSize: 11,
+    fontWeight: 800,
+    color: AdminTokens.ink,
+    boxShadow: '0 3px 10px rgba(20, 31, 58, 0.08)',
+  },
+  mapChipDot: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
     display: 'inline-block',
   },
-  activeChipLabel: { letterSpacing: 0.3 },
-  activeChipClose: {
+  mapChipLabel: { letterSpacing: 0.3 },
+  mapChipClose: {
     marginLeft: 2,
-    fontSize: 14,
+    fontSize: 13,
     lineHeight: 1,
-    color: '#94A0B5',
+    color: AdminTokens.inkFaint,
     fontWeight: 700,
   },
-  mapWrapper: {
-    position: 'relative',
-    height: 'calc(100vh - 220px)',
-    minHeight: 480,
-    borderRadius: 16,
-    overflow: 'hidden',
-    background: '#FFFFFF',
-    boxShadow: '0 6px 20px rgba(15, 22, 35, 0.08)',
+  previewBadge: {
+    position: 'absolute',
+    bottom: 16,
+    left: 16,
+    zIndex: 5,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '8px 14px',
+    borderRadius: 999,
+    background: AdminTokens.glassBgStrong,
+    backdropFilter: 'blur(14px) saturate(180%)',
+    WebkitBackdropFilter: 'blur(14px) saturate(180%)',
+    fontSize: 12,
+    color: AdminTokens.ink,
+    borderStyle: 'solid',
+    borderWidth: 1,
+    borderColor: AdminTokens.glassBorder,
+    boxShadow: '0 8px 24px rgba(10, 15, 36, 0.10)',
   },
-  mapEmpty: {
+  previewBadgeDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    background: AdminTokens.accent,
+    boxShadow: '0 0 0 4px rgba(79, 82, 214, 0.18)',
+    animation: 'admin-preview-pulse 1.6s ease-in-out infinite',
+  },
+  mapEmptyOverlay: {
     position: 'absolute',
     inset: 0,
     display: 'flex',
-    flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 32,
-    textAlign: 'center',
-    background:
-      'linear-gradient(180deg, #F8FAFC 0%, #EEF2F8 100%)',
+    padding: 24,
+    pointerEvents: 'none',
   },
-  mapEmptyIcon: { fontSize: 40, marginBottom: 12 },
-  mapEmptyTitle: { fontSize: 16, fontWeight: 800, color: '#0F1623', marginBottom: 6 },
-  mapEmptyHint: {
-    fontSize: 13,
-    color: '#5A6478',
-    maxWidth: 320,
-    lineHeight: 1.5,
+  mapEmptyCard: {
+    background: AdminTokens.glassBgStrong,
+    backdropFilter: 'blur(20px) saturate(180%)',
+    WebkitBackdropFilter: 'blur(20px) saturate(180%)',
+    borderStyle: 'solid',
+    borderWidth: 1,
+    borderColor: AdminTokens.glassBorder,
+    borderRadius: 20,
+    padding: '28px 32px',
+    textAlign: 'center' as React.CSSProperties['textAlign'],
+    maxWidth: 340,
+    boxShadow: '0 10px 40px rgba(20, 31, 58, 0.10)',
   },
-  footer: {
-    textAlign: 'center',
-    padding: '12px 0',
-    color: '#94A0B5',
-    fontSize: 12,
+  mapEmptyIcon: { fontSize: 40, marginBottom: 10 },
+  mapEmptyTitle: {
+    fontSize: 16,
+    fontWeight: 800,
+    color: AdminTokens.ink,
+    marginBottom: 6,
+    letterSpacing: -0.2,
   },
+  mapEmptyHint: { fontSize: 13, color: AdminTokens.inkSoft, lineHeight: 1.5 },
 };

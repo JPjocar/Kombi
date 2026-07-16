@@ -25,6 +25,13 @@ type RutaRow = {
   empresas_transporte: { nombre: string } | { nombre: string }[] | null;
 };
 
+/**
+ * Velocidad fija usada por la simulación cliente de combis.
+ * El campo `velocidad_kmh` en BD ya no se pide en el form del admin y se
+ * ignora en runtime — la animación siempre corre a esta velocidad.
+ */
+export const DEFAULT_SIM_SPEED_KMH = 22;
+
 // Module-level cache: routes don't change during a session, so a single
 // fetch hydrates every screen.
 let cache: CombiRoute[] | null = null;
@@ -57,7 +64,9 @@ function mapRow(row: RutaRow): CombiRoute {
     colorFranja: row.color_franja ?? '#FFFFFF',
     descripcionVisual: row.descripcion_visual ?? undefined,
     fare: asNumber(row.tarifa, 1.3),
-    avgSpeedKmh: asNumber(row.velocidad_kmh, 22),
+    // Ignoramos velocidad_kmh de BD: la simulación usa un valor fijo. Se
+    // guarda por retrocompatibilidad pero no influye en el runtime.
+    avgSpeedKmh: DEFAULT_SIM_SPEED_KMH,
     isLoop: row.es_circular ?? false,
     polyline,
   };

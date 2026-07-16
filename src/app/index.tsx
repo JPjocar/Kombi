@@ -1,7 +1,7 @@
 import * as Location from 'expo-location';
 import { router } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, Platform, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BottomSheet } from '@/components/bottom-sheet';
@@ -246,6 +246,29 @@ export default function HomeScreen() {
           </ThemedText>
         </View>
       </SafeAreaView>
+
+      {/* Admin access — solo web (en native el panel muestra placeholder).
+          Se ubica en el corner superior derecho para no competir con el
+          brand pill y quedar discreto ante el usuario pasajero. */}
+      {Platform.OS === 'web' && (
+        <SafeAreaView edges={['top']} style={styles.adminAccessWrap} pointerEvents="box-none">
+          <Pressable
+            onPress={() => router.push('/admin/login' as never)}
+            accessibilityLabel="Acceder al panel de administración"
+            style={({ pressed }) => [
+              styles.adminAccessBtn,
+              { backgroundColor: theme.surface, opacity: pressed ? 0.75 : 1 },
+              Shadows.floating,
+            ]}>
+            <View style={styles.adminAccessIcon}>
+              <ThemedText style={styles.adminAccessIconText}>⚙</ThemedText>
+            </View>
+            <ThemedText type="small" style={{ fontWeight: '700' }}>
+              Panel Admin
+            </ThemedText>
+          </Pressable>
+        </SafeAreaView>
+      )}
 
       {/* Recenter FAB */}
       <View style={[styles.fabWrap, { bottom: insets.bottom + (refine ? 160 : 320) }]}>
@@ -502,6 +525,36 @@ const styles = StyleSheet.create({
     gap: Spacing.one,
   },
   brandDot: { width: 10, height: 10, borderRadius: 5, marginRight: 6 },
+  adminAccessWrap: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    alignItems: 'flex-end',
+    paddingTop: Spacing.two,
+    paddingRight: Spacing.three,
+  },
+  adminAccessBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: Spacing.three,
+    paddingVertical: Spacing.two,
+    borderRadius: Radius.pill,
+    gap: Spacing.two,
+  },
+  adminAccessIcon: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: Brand.secondary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  adminAccessIconText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
+    lineHeight: 14,
+  },
   fabWrap: { position: 'absolute', right: Spacing.three },
   fab: {
     width: 52,

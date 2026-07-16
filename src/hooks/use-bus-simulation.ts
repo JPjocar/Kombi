@@ -2,68 +2,71 @@ import type { RefObject } from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import type { KombiMapHandle } from '@/components/map/kombi-map';
-import type { LatLng, RouteMatch } from '@/data/types';
+import type { Combi, LatLng, RouteMatch } from '@/data/types';
 import { cumulativeDistances, lerpLatLng } from '@/utils/geo';
 
 const TICK_MS = 1500;
-const NUM_BUSES = 3;
 
 /**
- * Live-bus simulation as a hook.
+ * Simulación de combis para UNA ruta.
  *
- * Buses move along a "virtual cycle":
- *   - Loop routes: cycleLength = total polyline length. When a bus
- *     completes a cycle it teleports from end → start.
- *   - Linear routes: cycleLength = 2 × total. The forward leg [0, total]
- *     maps 1:1 to the polyline; the backward leg [total, 2×total] maps
- *     to (2×total − cycleDistance) so the bus visually bounces end ↔
- *     start with no teleport.
+ * Un bus por cada combi OPERATIVA de la ruta. Si el admin marca una combi
+ * como "fuera de servicio", su ID desaparece del listado y el diff de
+ * markers de KombiMap la remueve del mapa automáticamente. Si no hay
+ * combis operativas, `buses` queda vacío y el marker set no incluye
+ * ningún bus — el mapa muestra solo el polyline + terminus.
  *
- * Spreading buses evenly across the cycle keeps the arrival interval at
- * the user's stop constant in both modes.
+ * Modelo "virtual cycle":
+ *   - Loop: cycleLength = total polyline.
+ *   - Linear: cycleLength = 2 × total (con "pliegue" en la segunda mitad).
  *
- * Marker management: the hook drives animateMarker/setMarkerPosition on
- * `mapRef` using ids of the form `bus-${route.id}-${i}`. Callers should
- * emit markers with matching ids so the WebView keeps them in sync. When
- * `match` switches, the screen's memoised marker array drops the old
- * route's bus ids (the diff removes them) and adds the new route's at
- * the freshly-initialised positions — no half-animated stragglers.
+ * Los buses se distribuyen equiespaciados sobre el ciclo cuando la lista
+ * cambia (ya sea porque se agregó una nueva combi o se cambió su estado).
  */
 
 export type BusState = {
-  /** Distance traveled along the virtual cycle, in meters. */
   cycleDistanceM: number;
   lastPos: LatLng;
 };
 
 export type BusSimulation = {
   buses: BusState[];
-  /** Seconds until the next bus reaches the user's board point. */
+  /** Segundos hasta la próxima llegada al board point (Infinity si no hay combis). */
   nextEta: number;
-  /** Mean ETA across all buses in seconds (display only). */
+  /** Promedio de ETAs en segundos. */
   avgEta: number;
-  /** 0..1 progress toward the next arrival, for animated bars. */
+  /** 0..1 progreso hacia la próxima llegada, para barras animadas. */
   progress: number;
-  /** Number of simulated buses (constant). */
+  /** Cantidad de combis animándose (== buses operativas). */
   numBuses: number;
-  /** Marker id helper so the screen can mirror our scheme. */
+  /** Helper para que la vista use el mismo esquema de ids que el hook. */
   markerIdFor: (index: number) => string;
 };
 
 export function useBusSimulation(
   match: RouteMatch | null,
+  combis: Combi[],
   mapRef: RefObject<KombiMapHandle | null>,
 ): BusSimulation {
   const polyline = match?.route.polyline ?? null;
   const routeId = match?.route.id ?? null;
 
+  const operativas = useMemo(
+    () => combis.filter((c) => c.operativa && c.routeId === routeId),
+    [combis, routeId],
+  );
+  const numBuses = operativas.length;
+
   const markerIdFor = useCallback(
-    (index: number) => `bus-${routeId ?? 'none'}-${index}`,
-    [routeId],
+    (index: number) => {
+      const combi = operativas[index];
+      return combi
+        ? `bus-${routeId ?? 'none'}-${combi.id}`
+        : `bus-${routeId ?? 'none'}-${index}`;
+    },
+    [operativas, routeId],
   );
 
-  // Cumulative distances + the polyline index closest to the board point
-  // — the user's "paradero virtual". Used both for animation and ETAs.
   const polyMeta = useMemo(() => {
     if (!polyline || polyline.length < 2 || !match) return null;
     const cum = cumulativeDistances(polyline);
@@ -109,9 +112,7 @@ export function useBusSimulation(
       if (!polyline || !polyMeta) return { latitude: 0, longitude: 0 };
       if (isLoop) return pointAtDistance(cycleDist);
       const actual =
-        cycleDist <= polyMeta.total
-          ? cycleDist
-          : 2 * polyMeta.total - cycleDist;
+        cycleDist <= polyMeta.total ? cycleDist : 2 * polyMeta.total - cycleDist;
       return pointAtDistance(actual);
     },
     [polyline, polyMeta, isLoop, pointAtDistance],
@@ -119,24 +120,22 @@ export function useBusSimulation(
 
   const [buses, setBuses] = useState<BusState[]>([]);
 
-  // Re-spawn N buses whenever the underlying route changes.
+  // Rehacer buses cuando cambia la ruta o el set de combis operativas.
   useEffect(() => {
-    if (!polyMeta || !polyline || cycleLength === 0) {
+    if (!polyMeta || !polyline || cycleLength === 0 || numBuses === 0) {
       setBuses([]);
       return;
     }
-    const initial: BusState[] = Array.from({ length: NUM_BUSES }, (_, i) => {
-      const cd = (cycleLength * (i + 1)) / (NUM_BUSES + 1);
+    const initial: BusState[] = Array.from({ length: numBuses }, (_, i) => {
+      const cd = (cycleLength * (i + 1)) / (numBuses + 1);
       return { cycleDistanceM: cd, lastPos: positionFromCycle(cd) };
     });
     setBuses(initial);
-  }, [polyMeta, polyline, cycleLength, positionFromCycle]);
+  }, [polyMeta, polyline, cycleLength, positionFromCycle, numBuses]);
 
-  // Animation tick: advance the cycle distance and push the new position
-  // to the map. Wraps trigger a hard snap for loops (teleport from end to
-  // start) and a smooth animate for linear routes (bounce).
   useEffect(() => {
-    if (!polyMeta || !polyline || speedMps === 0 || cycleLength === 0 || !routeId) return;
+    if (!polyMeta || !polyline || speedMps === 0 || cycleLength === 0 || !routeId || numBuses === 0)
+      return;
     const id = setInterval(() => {
       const dtSec = TICK_MS / 1000;
       setBuses((prev) =>
@@ -148,7 +147,7 @@ export function useBusSimulation(
             wrappedCircular = isLoop;
           }
           const pos = positionFromCycle(next);
-          const markerId = `bus-${routeId}-${i}`;
+          const markerId = markerIdFor(i);
           if (wrappedCircular) {
             mapRef.current?.setMarkerPosition(markerId, pos);
           } else {
@@ -159,12 +158,19 @@ export function useBusSimulation(
       );
     }, TICK_MS);
     return () => clearInterval(id);
-  }, [polyMeta, polyline, cycleLength, isLoop, positionFromCycle, speedMps, routeId, mapRef]);
+  }, [
+    polyMeta,
+    polyline,
+    cycleLength,
+    isLoop,
+    positionFromCycle,
+    speedMps,
+    routeId,
+    mapRef,
+    markerIdFor,
+    numBuses,
+  ]);
 
-  // ETAs based on the bus's cycle position. The forward pass at
-  // `boardDist` always counts; for linear routes the backward pass also
-  // visits the same physical stop at `2*total − boardDist`, so we take
-  // the smaller delta — the next visit regardless of direction.
   const etas = useMemo(() => {
     if (!polyMeta || speedMps === 0 || cycleLength === 0) return [] as number[];
     const { boardDist, total } = polyMeta;
@@ -179,24 +185,21 @@ export function useBusSimulation(
     });
   }, [buses, polyMeta, speedMps, isLoop, cycleLength]);
 
-  const nextEta = etas.length ? Math.min(...etas) : 0;
+  const nextEta = etas.length ? Math.min(...etas) : Number.POSITIVE_INFINITY;
   const avgEta = etas.length ? etas.reduce((a, b) => a + b, 0) / etas.length : 0;
 
-  // Expected gap between consecutive arrivals at the user's stop. Loops:
-  // each bus visits once per cycle. Linear: each bus visits twice (ida
-  // + vuelta), so dividing by 2*NUM_BUSES yields the equivalent gap a
-  // real bouncing line would have for the same length + fleet size.
-  const visitsPerCycle = isLoop ? NUM_BUSES : NUM_BUSES * 2;
+  const visitsPerCycle = isLoop ? Math.max(1, numBuses) : Math.max(1, numBuses * 2);
   const interval =
     cycleLength > 0 && speedMps > 0 ? cycleLength / visitsPerCycle / speedMps : 0;
-  const progress = interval > 0 ? 1 - Math.min(1, nextEta / interval) : 0;
+  const progress =
+    interval > 0 && Number.isFinite(nextEta) ? 1 - Math.min(1, nextEta / interval) : 0;
 
   return {
     buses,
     nextEta,
     avgEta,
     progress: Math.max(0, Math.min(1, progress)),
-    numBuses: NUM_BUSES,
+    numBuses,
     markerIdFor,
   };
 }

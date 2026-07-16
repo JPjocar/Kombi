@@ -5,6 +5,10 @@ import type { LatLng } from '@/data/types';
 import { supabase } from '@/lib/supabase';
 import { parseKml, polylineToEwkt } from '@/utils/kml-parser';
 
+// Notifica al padre cuando montamos con puntos preexistentes (edit mode)
+// para que el mapa preview arranque con la geometría actual — no se hace
+// en este archivo directamente, pero el hook está listo si se necesita.
+
 /**
  * Shared form for creating OR editing a combi route.
  *
@@ -19,7 +23,6 @@ export type RouteFormInitial = {
   codigo: string;
   nombreRuta: string;
   tarifa: number;
-  velocidad: number;
   esCircular: boolean;
   colorPrincipal: string;
   colorFranja: string;
@@ -35,6 +38,15 @@ export type RouteFormProps = {
   initial?: RouteFormInitial;
   onSuccess: (routeId: number) => void;
   onCancel?: () => void;
+  /**
+   * Se dispara cada vez que cambian los puntos parseados del KML. Los
+   * consumidores pueden mostrar el recorrido en un mapa preview mientras
+   * el admin todavía no envía el form.
+   *
+   * `points` es la geometría lista para renderear; `[]` significa que
+   * no hay KML válido cargado o que se borró la selección.
+   */
+  onPolylineChange?: (points: LatLng[]) => void;
 };
 
 const DEFAULTS: RouteFormInitial = {
@@ -42,7 +54,6 @@ const DEFAULTS: RouteFormInitial = {
   codigo: '',
   nombreRuta: '',
   tarifa: 1.3,
-  velocidad: 22,
   esCircular: true,
   colorPrincipal: '#FFFFFF',
   colorFranja: '#1E5AE6',
@@ -62,6 +73,7 @@ export function RouteForm({
   initial,
   onSuccess,
   onCancel,
+  onPolylineChange,
 }: RouteFormProps) {
   const init = { ...DEFAULTS, ...(initial ?? {}) };
 
@@ -70,7 +82,6 @@ export function RouteForm({
   const [codigo, setCodigo] = useState(init.codigo);
   const [nombreRuta, setNombreRuta] = useState(init.nombreRuta);
   const [tarifa, setTarifa] = useState(String(init.tarifa));
-  const [velocidad, setVelocidad] = useState(String(init.velocidad));
   const [esCircular, setEsCircular] = useState(init.esCircular);
   const [colorPrincipal, setColorPrincipal] = useState(init.colorPrincipal);
   const [colorFranja, setColorFranja] = useState(init.colorFranja);
@@ -82,6 +93,29 @@ export function RouteForm({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Validación por campo con estado "touched" (activado al blur y también
+  // al submit para forzar el render de todos los errores en pantalla).
+  type FieldName = 'empresaName' | 'codigo' | 'nombreRuta' | 'tarifa' | 'kml';
+  const [touched, setTouched] = useState<Partial<Record<FieldName, boolean>>>({});
+  const markTouched = (f: FieldName) =>
+    setTouched((prev) => (prev[f] ? prev : { ...prev, [f]: true }));
+
+  const fieldErrors = useMemo<Partial<Record<FieldName, string>>>(() => {
+    const errs: Partial<Record<FieldName, string>> = {};
+    if (!empresaName.trim()) errs.empresaName = 'Ingresa el nombre de la empresa.';
+    if (!codigo.trim()) errs.codigo = 'Ingresa el código (ej. L-5).';
+    else if (codigo.trim().length > 10) errs.codigo = 'Máximo 10 caracteres.';
+    if (!nombreRuta.trim()) errs.nombreRuta = 'Ingresa el nombre de la ruta.';
+    const t = parseFloat(tarifa);
+    if (!tarifa.trim() || !Number.isFinite(t)) errs.tarifa = 'Ingresa un número válido.';
+    else if (t < 0) errs.tarifa = 'La tarifa no puede ser negativa.';
+    if (mode === 'create' && kmlPoints.length < 2)
+      errs.kml = 'Sube un archivo KML válido con el recorrido.';
+    return errs;
+  }, [empresaName, codigo, nombreRuta, tarifa, kmlPoints.length, mode]);
+
+  const showErr = (f: FieldName) => (touched[f] ? fieldErrors[f] : undefined);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -127,34 +161,22 @@ export function RouteForm({
         return;
       }
       setKmlPoints(parsed.points);
+      onPolylineChange?.(parsed.points);
       if (parsed.name && !nombreRuta) setNombreRuta(parsed.name);
     } catch (err) {
       setKmlError(`No pudimos leer el archivo: ${(err as Error).message}`);
+      onPolylineChange?.([]);
     }
-  };
-
-  const validate = (): string | null => {
-    if (!empresaName.trim()) return 'Falta el nombre de la empresa.';
-    if (!codigo.trim()) return 'Falta el código de la ruta (ej. L-5).';
-    if (codigo.length > 10) return 'El código no puede tener más de 10 caracteres.';
-    if (!nombreRuta.trim()) return 'Falta el nombre de la ruta.';
-    const t = parseFloat(tarifa);
-    if (!Number.isFinite(t) || t < 0) return 'Tarifa inválida.';
-    const v = parseFloat(velocidad);
-    if (!Number.isFinite(v) || v <= 0) return 'Velocidad inválida.';
-    // In create mode the KML is required; in edit mode it's optional.
-    if (mode === 'create' && kmlPoints.length < 2) {
-      return 'Sube un archivo KML válido con la ruta.';
-    }
-    return null;
   };
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    const validationError = validate();
-    if (validationError) {
-      setError(validationError);
+    // Marca todos los campos como touched para mostrar sus errores inline
+    // aunque el usuario no haya blureado ninguno.
+    setTouched({ empresaName: true, codigo: true, nombreRuta: true, tarifa: true, kml: true });
+    if (Object.keys(fieldErrors).length > 0) {
+      setError('Revisa los campos marcados y vuelve a intentar.');
       return;
     }
     setSubmitting(true);
@@ -191,7 +213,9 @@ export function RouteForm({
         color_franja: colorFranja,
         descripcion_visual: descripcion.trim() || null,
         tarifa: parseFloat(tarifa),
-        velocidad_kmh: parseFloat(velocidad),
+        // La velocidad_kmh en BD queda en su default (22.0) — la simulación
+        // usa `DEFAULT_SIM_SPEED_KMH` desde routes-repository, así no
+        // pedimos este dato al admin.
         es_circular: esCircular,
       };
       if (kmlPoints.length >= 2) {
@@ -247,22 +271,26 @@ export function RouteForm({
       : 'Guardar cambios';
 
   return (
-    <form onSubmit={onSubmit} style={S.form}>
+    <form onSubmit={onSubmit} style={S.form} noValidate>
       <Field label="Empresa de transporte" required>
         <input
           list="empresas-list"
           value={empresaName}
           onChange={(e) => setEmpresaName(e.target.value)}
+          onBlur={() => markTouched('empresaName')}
           placeholder="Ej. COTUM Express S.A.C."
-          style={S.input}
-          required
+          style={inputStyle(showErr('empresaName'))}
+          aria-invalid={!!showErr('empresaName')}
         />
         <datalist id="empresas-list">
           {empresaSuggestions.map((em) => (
             <option key={em.id_empresa} value={em.nombre} />
           ))}
         </datalist>
-        <Hint>Si no existe, se creará automáticamente al guardar.</Hint>
+        <FieldError message={showErr('empresaName')} />
+        {!showErr('empresaName') && (
+          <Hint>Si no existe, se creará automáticamente al guardar.</Hint>
+        )}
       </Field>
 
       <Row>
@@ -270,11 +298,13 @@ export function RouteForm({
           <input
             value={codigo}
             onChange={(e) => setCodigo(e.target.value)}
+            onBlur={() => markTouched('codigo')}
             placeholder="L-5"
             maxLength={10}
-            style={S.input}
-            required
+            style={inputStyle(showErr('codigo'))}
+            aria-invalid={!!showErr('codigo')}
           />
+          <FieldError message={showErr('codigo')} />
         </Field>
         <Field label="Tarifa (S/.)" required style={{ flex: 1 }}>
           <input
@@ -283,20 +313,11 @@ export function RouteForm({
             min="0"
             value={tarifa}
             onChange={(e) => setTarifa(e.target.value)}
-            style={S.input}
-            required
+            onBlur={() => markTouched('tarifa')}
+            style={inputStyle(showErr('tarifa'))}
+            aria-invalid={!!showErr('tarifa')}
           />
-        </Field>
-        <Field label="Velocidad (km/h)" required style={{ flex: 1 }}>
-          <input
-            type="number"
-            step="0.5"
-            min="1"
-            value={velocidad}
-            onChange={(e) => setVelocidad(e.target.value)}
-            style={S.input}
-            required
-          />
+          <FieldError message={showErr('tarifa')} />
         </Field>
       </Row>
 
@@ -304,17 +325,19 @@ export function RouteForm({
         <input
           value={nombreRuta}
           onChange={(e) => setNombreRuta(e.target.value)}
+          onBlur={() => markTouched('nombreRuta')}
           placeholder="Ej. Cono Norte – Paucarpata (circular)"
-          style={S.input}
-          required
+          style={inputStyle(showErr('nombreRuta'))}
+          aria-invalid={!!showErr('nombreRuta')}
         />
+        <FieldError message={showErr('nombreRuta')} />
       </Field>
 
       <Row>
         <Field label="Color carrocería" style={{ flex: 1 }}>
           <ColorPair value={colorPrincipal} onChange={setColorPrincipal} />
         </Field>
-        <Field label="Color de la franja" style={{ flex: 1 }}>
+        <Field label="Color secundario" style={{ flex: 1 }}>
           <ColorPair value={colorFranja} onChange={setColorFranja} />
         </Field>
         <Field label="¿Ruta circular?" style={{ flex: 0 }}>
@@ -377,6 +400,7 @@ export function RouteForm({
             &lt;LineString&gt; más larga e ignoramos estilos y otros placemarks.
           </Hint>
         </div>
+        <FieldError message={showErr('kml')} />
       </Field>
 
       {error && <div style={S.alertError}>{error}</div>}
@@ -393,16 +417,34 @@ export function RouteForm({
         )}
         <button
           type="submit"
-          disabled={submitting || (kmlIsRequired && kmlPoints.length < 2)}
+          disabled={submitting}
           style={{
             ...S.btn,
             ...S.btnPrimary,
-            opacity: submitting || (kmlIsRequired && kmlPoints.length < 2) ? 0.6 : 1,
+            opacity: submitting ? 0.6 : 1,
           }}>
           {submitLabel}
         </button>
       </div>
     </form>
+  );
+}
+
+function inputStyle(err?: string): React.CSSProperties {
+  if (!err) return S.input;
+  return {
+    ...S.input,
+    borderColor: '#DC3B47',
+    boxShadow: '0 0 0 3px rgba(220, 59, 71, 0.12)',
+  };
+}
+
+function FieldError({ message }: { message?: string }) {
+  if (!message) return null;
+  return (
+    <div role="alert" style={S.fieldError}>
+      {message}
+    </div>
   );
 }
 
@@ -471,13 +513,26 @@ const S: Record<string, React.CSSProperties> = {
   hint: { fontSize: 12, color: '#94A0B5', marginTop: 2 },
   input: {
     appearance: 'none',
-    border: '1px solid #E3E7F0',
+    // Longhand para permitir override de solo borderColor/boxShadow sin
+    // conflicto de shorthand (React warn).
+    borderStyle: 'solid',
+    borderWidth: 1,
+    borderColor: '#E3E7F0',
     borderRadius: 12,
     padding: '10px 14px',
     fontSize: 14,
     color: '#0F1623',
     outline: 'none',
     background: '#FFFFFF',
+    boxShadow: 'none',
+    transition: 'border-color 0.15s, box-shadow 0.15s',
+  },
+  fieldError: {
+    fontSize: 12,
+    color: '#8F2028',
+    fontWeight: 500,
+    lineHeight: 1.4,
+    marginTop: 2,
   },
   colorInput: {
     width: 48,

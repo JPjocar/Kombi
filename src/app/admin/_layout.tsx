@@ -9,8 +9,7 @@ export default function AdminLayout() {
         animation: 'fade',
       }}>
       <Stack.Screen name="index" />
-      <Stack.Screen name="new-route" />
-      <Stack.Screen name="edit-route" />
+      <Stack.Screen name="login" />
     </Stack>
   );
 }

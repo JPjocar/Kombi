@@ -2,29 +2,22 @@ import type { RefObject } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
 import type { KombiMapHandle } from '@/components/map/kombi-map';
-import type { CombiRoute, LatLng } from '@/data/types';
+import type { Combi, CombiRoute, LatLng } from '@/data/types';
 import { cumulativeDistances, lerpLatLng } from '@/utils/geo';
 
 const TICK_MS = 1500;
-const NUM_BUSES_PER_ROUTE = 3;
 
 /**
- * Live-bus simulation for *multiple* routes at once. Used by the admin
- * dashboard where the operator can keep up to N routes active on a single
- * map and watch the combis move in real time.
+ * Simulación multi-ruta para el dashboard admin.
  *
- * Behaves like `useBusSimulation` but indexed by route id:
- *   - Loop routes: cycle = total polyline length, wraps end → start.
- *   - Linear routes: cycle = 2 × total, bounces end ↔ start.
+ * Cada ruta activa aporta N buses = combis operativas de esa ruta. Si el
+ * admin cambia el estado de una combi mientras la ruta está activa en el
+ * mapa, el consumidor debe llamar `invalidateCombisCache(routeId)` y
+ * pasar un `combisByRoute` fresco — el hook re-inicializa los buses de
+ * esa ruta preservando las demás.
  *
- * Marker management: drives animateMarker / setMarkerPosition using ids
- * of the form `bus-${routeId}-${i}`. Callers should mirror the same id
- * scheme in their declarative `markers` prop so the WebView diff renders
- * the bus icons at the right positions.
- *
- * Adding a route → buses spawn evenly distributed on its cycle.
- * Removing a route → its buses fade out of the next render (the diff layer
- * sees the ids disappear and calls removeMarker for each one).
+ * `combisByRoute`: map de `route.id` → array de combis (operativas y no).
+ * El filtro operativa=true se hace acá adentro.
  */
 
 export type BusState = {
@@ -34,6 +27,7 @@ export type BusState = {
 
 export type RouteSim = {
   route: CombiRoute;
+  operativas: Combi[];
   buses: BusState[];
 };
 
@@ -45,25 +39,18 @@ type Meta = {
   isLoop: boolean;
 };
 
-export const BUSES_PER_ROUTE = NUM_BUSES_PER_ROUTE;
-
-export function busMarkerId(routeId: string, index: number): string {
-  return `bus-${routeId}-${index}`;
+export function busMarkerIdForCombi(routeId: string, combiId: number): string {
+  return `bus-${routeId}-${combiId}`;
 }
 
 export function useMultiBusSimulation(
   routes: CombiRoute[],
+  combisByRoute: Record<string, Combi[]>,
   mapRef: RefObject<KombiMapHandle | null>,
 ): RouteSim[] {
   const [sims, setSims] = useState<RouteSim[]>([]);
-  // Per-route precomputed geometry / speed metadata. Kept in a ref so the
-  // tick effect can read the latest without re-subscribing on every change.
   const metaRef = useRef<Map<string, Meta>>(new Map());
 
-  // Whenever the active route set changes: build/refresh per-route meta,
-  // initialise buses for newly-added routes, and drop state for removed
-  // ones. Existing buses keep their cycle position so the UI stays smooth
-  // when other routes are toggled around them.
   useEffect(() => {
     const nextMeta = new Map<string, Meta>();
     routes.forEach((route) => {
@@ -87,28 +74,36 @@ export function useMultiBusSimulation(
         .map((route): RouteSim | null => {
           const meta = nextMeta.get(route.id);
           if (!meta) return null;
-          const existing = prevById.get(route.id);
-          if (existing) {
-            // Reuse positions but rebind to the current CombiRoute object
-            // in case any of its display fields changed.
-            return { route, buses: existing.buses };
-          }
-          const buses: BusState[] = Array.from(
-            { length: NUM_BUSES_PER_ROUTE },
-            (_, i) => {
-              const cd = (meta.cycleLength * (i + 1)) / (NUM_BUSES_PER_ROUTE + 1);
-              return { cycleDistanceM: cd, lastPos: positionFromCycle(route.polyline, meta, cd) };
-            },
+          const operativas = (combisByRoute[route.id] ?? []).filter(
+            (c) => c.operativa,
           );
-          return { route, buses };
+          const previous = prevById.get(route.id);
+
+          // Match buses previos por combiId cuando sea posible; los nuevos
+          // (nueva combi operativa) entran en posiciones interpoladas
+          // equiespaciadas entre los buses existentes.
+          const prevByCombiId = new Map<number, BusState>();
+          if (previous) {
+            previous.operativas.forEach((c, i) => {
+              const b = previous.buses[i];
+              if (b) prevByCombiId.set(c.id, b);
+            });
+          }
+
+          const buses: BusState[] = operativas.map((combi, i) => {
+            const existing = prevByCombiId.get(combi.id);
+            if (existing) return existing;
+            // Nueva combi: colocarla equiespaciada según el N nuevo.
+            const cd = (meta.cycleLength * (i + 1)) / (operativas.length + 1);
+            return { cycleDistanceM: cd, lastPos: positionFromCycle(route.polyline, meta, cd) };
+          });
+
+          return { route, operativas, buses };
         })
         .filter((s): s is RouteSim => s !== null);
     });
-  }, [routes]);
+  }, [routes, combisByRoute]);
 
-  // Single ticker that advances every bus across every active route. Using
-  // one interval (rather than one per route) keeps the bridge work batched
-  // and the buses synchronised tick-by-tick.
   useEffect(() => {
     if (sims.length === 0) return;
     const id = setInterval(() => {
@@ -125,7 +120,9 @@ export function useMultiBusSimulation(
               wrappedCircular = meta.isLoop;
             }
             const pos = positionFromCycle(sim.route.polyline, meta, next);
-            const markerId = busMarkerId(sim.route.id, i);
+            const combi = sim.operativas[i];
+            if (!combi) return { cycleDistanceM: next, lastPos: pos };
+            const markerId = busMarkerIdForCombi(sim.route.id, combi.id);
             if (wrappedCircular) {
               mapRef.current?.setMarkerPosition(markerId, pos);
             } else {
@@ -160,8 +157,6 @@ function pointAtDistance(polyline: LatLng[], cum: number[], distance: number): L
 
 function positionFromCycle(polyline: LatLng[], meta: Meta, cycleDist: number): LatLng {
   if (meta.isLoop) return pointAtDistance(polyline, meta.cum, cycleDist);
-  // Linear routes fold the second half of the cycle so the bus bounces
-  // back along the same polyline (ida + vuelta visual).
   const actual = cycleDist <= meta.total ? cycleDist : 2 * meta.total - cycleDist;
   return pointAtDistance(polyline, meta.cum, actual);
 }

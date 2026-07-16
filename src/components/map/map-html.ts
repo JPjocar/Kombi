@@ -305,19 +305,35 @@ export function buildMapHtml(opts: {
         userMarker.setMap(map);
       }
 
-      function upsertPolyline(id, points, color) {
+      function upsertPolyline(id, points, color, options) {
         var existing = polylinesById[id];
         if (existing) { existing.setMap(null); delete polylinesById[id]; }
         if (!points || !points.length) return;
         var path = points.map(function(p) { return { lat: p.latitude, lng: p.longitude }; });
-        polylinesById[id] = new google.maps.Polyline({
+        options = options || {};
+        var isDashed = !!options.dashed;
+        var polyOpts = {
           path: path,
           strokeColor: color || '#FF6A3D',
-          strokeOpacity: 0.95,
-          strokeWeight: 6,
+          strokeOpacity: isDashed ? 0 : (options.opacity != null ? options.opacity : 0.95),
+          strokeWeight: options.weight || 6,
           geodesic: false,
           map: map,
-        });
+          zIndex: options.zIndex || 1,
+        };
+        if (isDashed) {
+          polyOpts.icons = [{
+            icon: {
+              path: 'M 0,-1 0,1',
+              strokeOpacity: 1,
+              strokeColor: color || '#FF6A3D',
+              scale: options.weight ? options.weight / 2 : 3,
+            },
+            offset: '0',
+            repeat: '14px',
+          }];
+        }
+        polylinesById[id] = new google.maps.Polyline(polyOpts);
       }
 
       function removePolyline(id) {
@@ -514,7 +530,7 @@ export function buildMapHtml(opts: {
               case 'upsertMarker': return upsertMarker(data.marker);
               case 'removeMarker': return removeMarker(data.id);
               case 'setPolyline': return setPolyline(data.points, data.color);
-              case 'upsertPolyline': return upsertPolyline(data.id, data.points, data.color);
+              case 'upsertPolyline': return upsertPolyline(data.id, data.points, data.color, data.options);
               case 'removePolyline': return removePolyline(data.id);
               case 'animateMarker': return animateMarker(data.id, data.to, data.durationMs);
               case 'setMarkerPosition': return setMarkerPosition(data.id, data.location);

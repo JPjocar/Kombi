@@ -61,8 +61,21 @@ export type KombiMapHandle = {
    * Adds or replaces an additional polyline alongside the declarative
    * `polyline` prop. Used by views that need to render multiple route
    * paths at once (e.g. the admin live map).
+   *
+   * `options`: `weight` (px), `opacity` (0..1), `dashed` (dotted style,
+   * usado para previews), `zIndex`.
    */
-  upsertPolyline: (id: string, points: LatLng[], color?: string) => void;
+  upsertPolyline: (
+    id: string,
+    points: LatLng[],
+    color?: string,
+    options?: {
+      weight?: number;
+      opacity?: number;
+      dashed?: boolean;
+      zIndex?: number;
+    },
+  ) => void;
   removePolyline: (id: string) => void;
   setCenterPin: (config: CenterPinConfig) => void;
   /**
@@ -204,8 +217,8 @@ export const KombiMap = forwardRef<KombiMapHandle, KombiMapProps>(function Kombi
         prevMarkersRef.current.delete(id);
         post({ type: 'removeMarker', id });
       },
-      upsertPolyline(id, points, color) {
-        post({ type: 'upsertPolyline', id, points, color });
+      upsertPolyline(id, points, color, options) {
+        post({ type: 'upsertPolyline', id, points, color, options });
       },
       removePolyline(id) {
         post({ type: 'removePolyline', id });

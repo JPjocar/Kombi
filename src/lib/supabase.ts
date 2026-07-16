@@ -1,26 +1,39 @@
 import 'react-native-url-polyfill/auto';
 
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient } from '@supabase/supabase-js';
 
 /**
- * Supabase client for Kombi.
+ * Supabase client para Kombi.
  *
- * Uses the project's anon/publishable key, so all reads/writes are subject
- * to Row-Level Security policies on each table. The key may safely ship
- * to the client — RLS is what guards the data.
+ * La app de pasajeros funciona anónima (RLS con lectura pública). El panel
+ * `/admin/*` requiere iniciar sesión con un usuario que tenga
+ * `app_metadata.role === 'admin'`.
  *
- * Auth session persistence is disabled because we're running anon-only
- * for now (per product decision). When we add Supabase Auth later, swap
- * in `@react-native-async-storage/async-storage` as the storage adapter.
+ * Persistencia:
+ *   - En cliente (browser / native): AsyncStorage (localStorage en web).
+ *   - En prerender web (Expo output: static): NO hay `window`, así que
+ *     usamos un storage no-op para evitar `ReferenceError: window is not
+ *     defined` durante el bundling / static generation. La app siempre
+ *     rehidrata la sesión en el primer render del cliente.
  */
 
 const SUPABASE_URL = 'https://ngipcecvgyfpskwrlvhh.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_53y91_kg9NTJfpfM058yvA_sow-YCe3';
 
+const isBrowser = typeof window !== 'undefined';
+
+const noopStorage = {
+  getItem: async (_key: string) => null,
+  setItem: async (_key: string, _value: string) => {},
+  removeItem: async (_key: string) => {},
+};
+
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
-    persistSession: false,
-    autoRefreshToken: false,
+    storage: isBrowser ? AsyncStorage : noopStorage,
+    persistSession: isBrowser,
+    autoRefreshToken: isBrowser,
     detectSessionInUrl: false,
   },
 });

@@ -7,18 +7,17 @@ import { ThemedText } from '@/components/themed-text';
 import { Brand, Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 
-export default function EditRouteAdminMobile() {
+/**
+ * Native (mobile) placeholder for the admin login.
+ * El login real vive en login.web.tsx.
+ */
+export default function AdminLoginMobile() {
   const theme = useTheme();
   return (
     <SafeAreaView style={[styles.root, { backgroundColor: theme.background }]}>
       <View style={styles.box}>
         <ThemedText type="subtitle" style={{ textAlign: 'center' }}>
-          Edición solo para web
-        </ThemedText>
-        <ThemedText
-          themeColor="textSecondary"
-          style={{ textAlign: 'center', marginTop: Spacing.three }}>
-          Edita rutas desde el panel en navegador (/admin).
+          Panel de administración solo para web
         </ThemedText>
         <Pressable
           onPress={() => router.replace('/')}
@@ -26,9 +25,7 @@ export default function EditRouteAdminMobile() {
             styles.btn,
             { backgroundColor: Brand.primary, opacity: pressed ? 0.85 : 1 },
           ]}>
-          <ThemedText style={{ color: '#fff', fontWeight: '800' }}>
-            Volver al inicio
-          </ThemedText>
+          <ThemedText style={{ color: '#fff', fontWeight: '800' }}>Volver</ThemedText>
         </Pressable>
       </View>
     </SafeAreaView>
@@ -36,12 +33,7 @@ export default function EditRouteAdminMobile() {
 }
 
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: Spacing.four,
-  },
+  root: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: Spacing.four },
   box: { alignItems: 'center', gap: Spacing.three },
   btn: {
     paddingHorizontal: Spacing.four,

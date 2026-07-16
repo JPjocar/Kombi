@@ -111,8 +111,8 @@ export const KombiMap = forwardRef<KombiMapHandle, KombiMapProps>(function Kombi
         prevMarkersRef.current.delete(id);
         post({ type: 'removeMarker', id });
       },
-      upsertPolyline(id, points, color) {
-        post({ type: 'upsertPolyline', id, points, color });
+      upsertPolyline(id, points, color, options) {
+        post({ type: 'upsertPolyline', id, points, color, options });
       },
       removePolyline(id) {
         post({ type: 'removePolyline', id });

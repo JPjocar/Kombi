@@ -40,6 +40,18 @@ export type CombiRoute = {
   isLoop?: boolean;
 };
 
+/**
+ * Combi individual asignada a una ruta.
+ * Solo se anima en el mapa cuando `operativa === true`.
+ */
+export type Combi = {
+  id: number;
+  routeId: string;
+  placa: string;
+  operativa: boolean;
+  createdAt: string;
+};
+
 export type RouteMatch = {
   route: CombiRoute;
   /**

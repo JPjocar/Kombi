@@ -10,8 +10,9 @@ import { KombiMap, type KombiMapHandle, type KombiMarker } from '@/components/ma
 import { RouteCard } from '@/components/route-card';
 import { ThemedText } from '@/components/themed-text';
 import { Brand, Radius, Shadows, Spacing } from '@/constants/theme';
+import { loadCombisByRoute } from '@/data/combis-repository';
 import { getCachedRoutes, loadAllRoutes } from '@/data/routes-repository';
-import type { CombiRoute, LatLng, RouteMatch } from '@/data/types';
+import type { Combi, CombiRoute, LatLng, RouteMatch } from '@/data/types';
 import { useBusSimulation } from '@/hooks/use-bus-simulation';
 import { useTheme } from '@/hooks/use-theme';
 import { useTripStore } from '@/state/trip-store';
@@ -79,11 +80,32 @@ export default function RouteOptionsScreen() {
     [matches, selectedId],
   );
 
-  // Live simulation for the currently-selected route. The hook is keyed
-  // by selected.route.id internally (marker ids are prefixed), so the
-  // map's marker diff swaps cleanly when the user picks another option.
+  // Combis operativas de la ruta seleccionada. Se recargan cada vez que
+  // cambia el `selected.route.id`. Los pasajeros ven el estado actual al
+  // entrar; no polleamos en vivo por ahora.
+  const [combisByRoute, setCombisByRoute] = useState<Record<string, Combi[]>>({});
+  useEffect(() => {
+    if (!selected) return;
+    let cancelled = false;
+    loadCombisByRoute(selected.route.id).then((cs) => {
+      if (cancelled) return;
+      setCombisByRoute((prev) => ({ ...prev, [selected.route.id]: cs }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected]);
+
+  const combisSelected = selected
+    ? combisByRoute[selected.route.id] ?? []
+    : [];
+
+  // Live simulation for the currently-selected route. Los buses = 1 por
+  // combi operativa; si no hay combis operativas, `buses` queda vacío y
+  // el ETA card muestra estado "sin combis en circulación".
   const { buses, nextEta, avgEta, progress, numBuses, markerIdFor } = useBusSimulation(
     selected,
+    combisSelected,
     mapRef,
   );
 
@@ -282,21 +304,29 @@ export default function RouteOptionsScreen() {
                     {selected.route.name}
                   </ThemedText>
                   <ThemedText type="small" themeColor="textSecondary" numberOfLines={1}>
-                    {numBuses} combis en vivo · S/ {selected.route.fare.toFixed(2)}
+                    {numBuses === 0
+                      ? 'Sin combis en circulación'
+                      : `${numBuses} ${numBuses === 1 ? 'combi' : 'combis'} en vivo`}{' '}
+                    · S/ {selected.route.fare.toFixed(2)}
                   </ThemedText>
                 </View>
                 <View style={{ alignItems: 'flex-end' }}>
                   <ThemedText type="small" themeColor="textSecondary">
-                    {here ? '¡Sube!' : 'Próxima en'}
+                    {numBuses === 0 ? '—' : here ? '¡Sube!' : 'Próxima en'}
                   </ThemedText>
                   <ThemedText
                     style={{
                       fontSize: 26,
                       fontWeight: '800',
-                      color: here ? Brand.success : Brand.primary,
+                      color:
+                        numBuses === 0
+                          ? theme.textMuted
+                          : here
+                            ? Brand.success
+                            : Brand.primary,
                       lineHeight: 30,
                     }}>
-                    {here ? '0:00' : formatClock(nextEta)}
+                    {numBuses === 0 ? '—:—' : here ? '0:00' : formatClock(nextEta)}
                   </ThemedText>
                 </View>
               </View>
