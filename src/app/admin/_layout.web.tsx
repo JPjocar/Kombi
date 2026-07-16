@@ -1,9 +1,6 @@
 import { Stack, useRouter, useSegments } from 'expo-router';
 import React, { useEffect } from 'react';
 
-// Side-effect import: inyecta Inter + reglas responsivas + keyframes al
-// cargar cualquier ruta admin (incluida /admin/login).
-import '@/components/admin/admin-shell';
 import { authStore, useAuthStore } from '@/state/auth-store';
 
 /**
@@ -66,8 +63,14 @@ export default function AdminLayoutWeb() {
 
   return (
     <Stack screenOptions={{ headerShown: false, animation: 'fade' }}>
-      <Stack.Screen name="login" />
-      <Stack.Screen name="index" />
+      <Stack.Screen
+        name="login"
+        options={{ title: 'Iniciar sesión · Kombi Admin' }}
+      />
+      <Stack.Screen
+        name="index"
+        options={{ title: 'Panel de rutas · Kombi Admin' }}
+      />
     </Stack>
   );
 }

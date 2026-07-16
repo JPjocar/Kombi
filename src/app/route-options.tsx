@@ -8,6 +8,7 @@ import { BottomSheet } from '@/components/bottom-sheet';
 import { BusVisual } from '@/components/bus-visual';
 import { KombiMap, type KombiMapHandle, type KombiMarker } from '@/components/map/kombi-map';
 import { RouteCard } from '@/components/route-card';
+import { RouteCardSkeleton } from '@/components/skeleton';
 import { ThemedText } from '@/components/themed-text';
 import { Brand, Radius, Shadows, Spacing } from '@/constants/theme';
 import { loadCombisByRoute } from '@/data/combis-repository';
@@ -41,20 +42,35 @@ export default function RouteOptionsScreen() {
 
   const [routes, setRoutes] = useState<CombiRoute[]>(() => getCachedRoutes() ?? []);
   const [loadingRoutes, setLoadingRoutes] = useState(routes.length === 0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
     if (routes.length > 0) return;
     let cancelled = false;
+    setLoadingRoutes(true);
+    setLoadError(null);
     (async () => {
-      const data = await loadAllRoutes();
-      if (cancelled) return;
-      setRoutes(data);
-      setLoadingRoutes(false);
+      try {
+        const data = await loadAllRoutes();
+        if (cancelled) return;
+        setRoutes(data);
+        if (data.length === 0) {
+          setLoadError('No pudimos cargar las rutas. Revisa tu conexión.');
+        }
+      } catch (e) {
+        if (cancelled) return;
+        setLoadError('No pudimos cargar las rutas. Revisa tu conexión.');
+      } finally {
+        if (!cancelled) setLoadingRoutes(false);
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [routes.length]);
+  }, [routes.length, retryTick]);
+
+  const retryLoad = useCallback(() => setRetryTick((t) => t + 1), []);
 
   const matches = useMemo<RouteMatch[]>(() => {
     if (!origin || !destination || routes.length === 0) return [];
@@ -362,8 +378,37 @@ export default function RouteOptionsScreen() {
           </View>
 
           {loadingRoutes ? (
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={{ paddingBottom: Spacing.four }}>
+              <RouteCardSkeleton />
+              <RouteCardSkeleton />
+              <RouteCardSkeleton />
+            </ScrollView>
+          ) : loadError ? (
             <View style={{ paddingVertical: Spacing.four, alignItems: 'center' }}>
-              <ActivityIndicator color={Brand.primary} />
+              <ThemedText type="subtitle" style={{ fontSize: 18, textAlign: 'center' }}>
+                No pudimos cargar las rutas
+              </ThemedText>
+              <ThemedText
+                type="small"
+                themeColor="textSecondary"
+                style={{ textAlign: 'center', marginTop: Spacing.two, marginBottom: Spacing.three }}>
+                Revisa tu conexión a internet y vuelve a intentar.
+              </ThemedText>
+              <Pressable
+                onPress={retryLoad}
+                style={({ pressed }) => [
+                  {
+                    paddingHorizontal: Spacing.four,
+                    paddingVertical: Spacing.three,
+                    borderRadius: Radius.pill,
+                    backgroundColor: Brand.primary,
+                    opacity: pressed ? 0.85 : 1,
+                  },
+                ]}>
+                <ThemedText style={{ color: '#fff', fontWeight: '700' }}>↻ Reintentar</ThemedText>
+              </Pressable>
             </View>
           ) : matches.length === 0 ? (
             <View style={{ paddingVertical: Spacing.four, alignItems: 'center' }}>

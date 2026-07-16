@@ -74,6 +74,21 @@ export default function AdminDashboardWeb() {
   // Confirmación modal para eliminación de ruta.
   const [routeToDelete, setRouteToDelete] = useState<{ id: number; label: string } | null>(null);
 
+  // Título dinámico del <head> según el panel activo. Mejora la UX cuando
+  // el admin tiene múltiples tabs: cada pestaña dice en qué está.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const suffix = ' · Kombi Admin';
+    let base: string;
+    switch (panel.kind) {
+      case 'list': base = 'Panel de rutas'; break;
+      case 'new-route': base = 'Nueva ruta'; break;
+      case 'edit-route': base = 'Editar ruta'; break;
+      case 'combis': base = 'Combis'; break;
+    }
+    document.title = base + suffix;
+  }, [panel]);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -227,7 +242,17 @@ export default function AdminDashboardWeb() {
             {flash}
           </AdminAlert>
         )}
-        {error && <AdminAlert kind="error">{error}</AdminAlert>}
+        {error && (
+          <AdminAlert kind="error">
+            <span style={{ marginRight: 12 }}>{error}</span>
+            <button
+              type="button"
+              onClick={loadData}
+              style={S.retryBtn}>
+              ↻ Reintentar
+            </button>
+          </AdminAlert>
+        )}
 
         {panel.kind === 'list' && (
           <RoutesListPanel
@@ -428,6 +453,19 @@ export default function AdminDashboardWeb() {
 }
 
 const S: Record<string, React.CSSProperties> = {
+  retryBtn: {
+    background: '#FFFFFF',
+    borderStyle: 'solid',
+    borderWidth: 1,
+    borderColor: 'rgba(143, 32, 40, 0.35)',
+    color: '#8F2028',
+    padding: '5px 12px',
+    borderRadius: 999,
+    fontSize: 12,
+    fontWeight: 700,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+  },
   page: {
     // expo-router en web envuelve cada pantalla en un contenedor con
     // overflow: hidden. Sin height + overflowY explícitos acá, el

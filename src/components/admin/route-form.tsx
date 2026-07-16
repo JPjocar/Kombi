@@ -47,6 +47,11 @@ export type RouteFormProps = {
    * no hay KML válido cargado o que se borró la selección.
    */
   onPolylineChange?: (points: LatLng[]) => void;
+  /**
+   * Se dispara cuando el form pasa de "sin cambios" a "con cambios" (o
+   * viceversa). Permite al padre mostrar un warning antes de descartar.
+   */
+  onDirtyChange?: (dirty: boolean) => void;
 };
 
 const DEFAULTS: RouteFormInitial = {
@@ -74,6 +79,7 @@ export function RouteForm({
   onSuccess,
   onCancel,
   onPolylineChange,
+  onDirtyChange,
 }: RouteFormProps) {
   const init = { ...DEFAULTS, ...(initial ?? {}) };
 
@@ -116,6 +122,44 @@ export function RouteForm({
   }, [empresaName, codigo, nombreRuta, tarifa, kmlPoints.length, mode]);
 
   const showErr = (f: FieldName) => (touched[f] ? fieldErrors[f] : undefined);
+
+  // Dirty tracking — cualquier diferencia respecto al `init` significa
+  // "cambios sin guardar". Se emite al padre para que dispare warnings.
+  const isDirty = useMemo(() => {
+    return (
+      empresaName !== init.empresaName ||
+      codigo !== init.codigo ||
+      nombreRuta !== init.nombreRuta ||
+      tarifa !== String(init.tarifa) ||
+      esCircular !== init.esCircular ||
+      colorPrincipal !== init.colorPrincipal ||
+      colorFranja !== init.colorFranja ||
+      descripcion !== init.descripcionVisual ||
+      kmlPoints.length > 0
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    empresaName, codigo, nombreRuta, tarifa, esCircular,
+    colorPrincipal, colorFranja, descripcion, kmlPoints.length,
+    init.empresaName, init.codigo, init.nombreRuta, init.tarifa,
+    init.esCircular, init.colorPrincipal, init.colorFranja, init.descripcionVisual,
+  ]);
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  // Warning nativo del navegador al cerrar/recargar la pestaña con
+  // cambios sin guardar. Chrome/Firefox muestran su prompt genérico —
+  // no podemos customizar el copy pero al menos evitamos pérdida silente.
+  useEffect(() => {
+    if (!isDirty || typeof window === 'undefined') return;
+    const handler = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [isDirty]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -395,10 +439,44 @@ export function RouteForm({
               ) : null}
             </div>
           )}
-          <Hint>
-            Exporta tu ruta desde Google My Maps como KML. Tomamos la
-            &lt;LineString&gt; más larga e ignoramos estilos y otros placemarks.
-          </Hint>
+          <div style={S.kmlInfoBox}>
+            <div style={S.kmlInfoTitle}>
+              <span aria-hidden style={{ marginRight: 6 }}>📄</span>
+              ¿Qué es un archivo KML?
+            </div>
+            <div style={S.kmlInfoText}>
+              KML es el formato estándar que Google Maps usa para exportar
+              recorridos. Cada punto del archivo define una coordenada de
+              la ruta. Nosotros tomamos la <code style={S.inlineCode}>&lt;LineString&gt;</code> más
+              larga del archivo e ignoramos placemarks y estilos.
+            </div>
+            <ol style={S.kmlSteps}>
+              <li>
+                Abre{' '}
+                <a
+                  href="https://www.google.com/maps/d/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={S.kmlLink}>
+                  Google My Maps
+                </a>{' '}
+                y crea un mapa nuevo.
+              </li>
+              <li>Dibuja tu ruta con la herramienta "Añadir línea".</li>
+              <li>
+                En el menú del mapa, elige <strong>Exportar a KML/KMZ</strong> y
+                marca <strong>"KML (en lugar de KMZ)"</strong>.
+              </li>
+              <li>Sube ese archivo aquí.</li>
+            </ol>
+            <a
+              href="https://support.google.com/mymaps/answer/3024454?hl=es"
+              target="_blank"
+              rel="noopener noreferrer"
+              style={S.kmlLinkMore}>
+              Ver la guía oficial de Google →
+            </a>
+          </div>
         </div>
         <FieldError message={showErr('kml')} />
       </Field>
@@ -533,6 +611,57 @@ const S: Record<string, React.CSSProperties> = {
     fontWeight: 500,
     lineHeight: 1.4,
     marginTop: 2,
+  },
+  kmlInfoBox: {
+    marginTop: 12,
+    padding: 14,
+    background: 'rgba(59, 125, 246, 0.06)',
+    borderRadius: 10,
+    borderStyle: 'solid',
+    borderWidth: 1,
+    borderColor: 'rgba(59, 125, 246, 0.14)',
+  },
+  kmlInfoTitle: {
+    fontSize: 13,
+    fontWeight: 700,
+    color: '#1B4FB5',
+    marginBottom: 4,
+  },
+  kmlInfoText: {
+    fontSize: 12,
+    color: '#4A5170',
+    lineHeight: 1.55,
+    marginBottom: 10,
+  },
+  inlineCode: {
+    fontFamily: 'ui-monospace, "Cascadia Mono", Menlo, monospace',
+    fontSize: 11,
+    background: 'rgba(59, 125, 246, 0.10)',
+    padding: '1px 5px',
+    borderRadius: 4,
+  },
+  kmlSteps: {
+    margin: 0,
+    paddingLeft: 20,
+    fontSize: 12,
+    color: '#4A5170',
+    lineHeight: 1.7,
+  },
+  kmlLink: {
+    color: '#1B4FB5',
+    fontWeight: 700,
+    textDecoration: 'none',
+    borderBottomStyle: 'solid',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(27, 79, 181, 0.35)',
+  },
+  kmlLinkMore: {
+    display: 'inline-block',
+    marginTop: 10,
+    fontSize: 12,
+    fontWeight: 700,
+    color: '#1B4FB5',
+    textDecoration: 'none',
   },
   colorInput: {
     width: 48,

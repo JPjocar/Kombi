@@ -36,10 +36,15 @@ export default function HomeScreen() {
   const [pendingLocation, setPendingLocation] = useState<LatLng | null>(null);
   const [locating, setLocating] = useState(true);
 
-  // Snap points for the trip-planning sheet. Tracked so the map padding
-  // stays in sync with the sheet height — the visible map center always
-  // lands above the sheet.
-  const homeSnapPoints = [120, 320];
+  // Snap points DINÁMICOS: el max snap se recomputa según si origen y
+  // destino tienen `hint`. Así el sheet abraza al contenido en cada
+  // estado (sin hints, con uno, con dos) y no queda espacio muerto ni
+  // arriba ni abajo del CTA.
+  //
+  // Base 280 = title + 2 fields sin hint + swap + CTA + chrome del sheet.
+  // Cada hint suma ~22 (una línea `type="small"`).
+  const hintsCount = (origin?.hint ? 1 : 0) + (destination?.hint ? 1 : 0);
+  const homeSnapPoints = useMemo(() => [120, 280 + hintsCount * 22], [hintsCount]);
   const [sheetIndex, setSheetIndex] = useState(1);
   const currentSheetHeight = homeSnapPoints[sheetIndex] ?? homeSnapPoints[homeSnapPoints.length - 1];
 
@@ -270,8 +275,16 @@ export default function HomeScreen() {
         </SafeAreaView>
       )}
 
-      {/* Recenter FAB */}
-      <View style={[styles.fabWrap, { bottom: insets.bottom + (refine ? 160 : 320) }]}>
+      {/* Recenter FAB — sigue al sheet: cuando lo colapsan a 120, el FAB
+          baja con él; cuando lo expanden, se queda arriba con margen. */}
+      <View
+        style={[
+          styles.fabWrap,
+          {
+            bottom:
+              insets.bottom + (refine ? 160 : currentSheetHeight + Spacing.three),
+          },
+        ]}>
         <Pressable
           onPress={recenter}
           accessibilityLabel="Centrar mapa"
@@ -363,9 +376,9 @@ export default function HomeScreen() {
           snapPoints={homeSnapPoints}
           initialIndex={1}
           onSnapChange={setSheetIndex}
-          bottomInset={insets.bottom + Spacing.three}>
+          bottomInset={insets.bottom + Spacing.two}>
           <View style={{ paddingHorizontal: Spacing.four, flex: 1 }}>
-            <ThemedText style={{ fontWeight: '800', fontSize: 20, marginBottom: Spacing.two }}>
+            <ThemedText style={{ fontWeight: '800', fontSize: 19, marginBottom: Spacing.one }}>
               Planifica tu viaje
             </ThemedText>
 
@@ -576,7 +589,7 @@ const styles = StyleSheet.create({
   field: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: Spacing.three,
+    paddingVertical: Spacing.two,
     gap: Spacing.three,
   },
   fieldDot: { width: 16, height: 16, borderRadius: 8, borderWidth: 4 },
@@ -587,9 +600,9 @@ const styles = StyleSheet.create({
     gap: Spacing.two,
   },
   swapBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: Spacing.one,

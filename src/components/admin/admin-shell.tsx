@@ -16,7 +16,8 @@ export const AdminTokens = {
   // Text
   ink: '#0A0F24',
   inkSoft: '#4A5170',
-  inkFaint: '#8B92AB',
+  // WCAG AA: subimos de #8B92AB (~4.0:1) a #6E7692 (~5.1:1) sobre blanco.
+  inkFaint: '#6E7692',
   inkOnDark: '#FFFFFF',
 
   // Brand (Kombi orange, más restringido)
@@ -102,13 +103,8 @@ export function AdminNavbar() {
     <nav style={S.nav} aria-label="Barra superior">
       <div className="admin-nav-inner" style={S.navInner}>
         <div style={S.brandGroup}>
-          <div style={S.brandLogo}>
-            <div style={S.brandLogoInner}>
-              <span style={S.brandLogoText}>K</span>
-            </div>
-          </div>
           <div style={S.brandTextGroup}>
-            <span style={S.brandName}>Kombi</span>
+            <span style={S.brandName}>KOMBI</span>
             <span className="admin-brand-pill" style={S.brandPill}>Panel Admin</span>
           </div>
         </div>
@@ -189,22 +185,61 @@ export const AdminButton = {
   ),
 };
 
+/**
+ * AdminAlert
+ *
+ * Comportamiento de auto-dismiss:
+ *  - success/info con onDismiss → 5000ms por default (leer + entender).
+ *  - error → NO auto-dismiss (el usuario tiene que actuar).
+ *  - autoDismissMs override explícito manda: `0` desactiva, `>0` fija tiempo.
+ *  - Se pausa mientras el mouse está encima o el foco dentro (Material
+ *    Design). Al salir, el timer se reinicia con el tiempo completo.
+ *
+ * Basado en investigación NN/g: 5s cubre lecturas cortas típicas; para
+ * avisos con call-to-action (link inline) el llamador puede subirlo a
+ * 7000-8000ms.
+ */
 export function AdminAlert({
   kind,
   children,
   onDismiss,
+  autoDismissMs,
 }: {
   kind: 'success' | 'error' | 'info';
   children: React.ReactNode;
   onDismiss?: () => void;
+  autoDismissMs?: number;
 }) {
   const map = {
     success: { bg: AdminTokens.successSoft, color: '#0A6D48', icon: '✓' },
     error: { bg: AdminTokens.dangerSoft, color: '#8F2028', icon: '⚠' },
     info: { bg: AdminTokens.infoSoft, color: '#1B4FB5', icon: 'ℹ' },
   }[kind];
+
+  // Default: 5s para success/info si hay onDismiss; nada para error.
+  const effectiveTimeout = (() => {
+    if (autoDismissMs !== undefined) return autoDismissMs;
+    if (!onDismiss) return 0;
+    if (kind === 'error') return 0;
+    return 5000;
+  })();
+
+  const [paused, setPaused] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!effectiveTimeout || !onDismiss || paused) return;
+    const id = window.setTimeout(onDismiss, effectiveTimeout);
+    return () => window.clearTimeout(id);
+  }, [effectiveTimeout, onDismiss, paused]);
+
   return (
-    <div style={{ ...atomStyles.alert, background: map.bg, color: map.color }} role="status">
+    <div
+      style={{ ...atomStyles.alert, background: map.bg, color: map.color }}
+      role="status"
+      onMouseEnter={() => effectiveTimeout > 0 && setPaused(true)}
+      onMouseLeave={() => effectiveTimeout > 0 && setPaused(false)}
+      onFocus={() => effectiveTimeout > 0 && setPaused(true)}
+      onBlur={() => effectiveTimeout > 0 && setPaused(false)}>
       <span style={atomStyles.alertIcon} aria-hidden>{map.icon}</span>
       <span style={{ flex: 1 }}>{children}</span>
       {onDismiss && (
@@ -363,42 +398,30 @@ const S: Record<string, React.CSSProperties> = {
     // fontFamily heredada de body (Inter global inyectada).
   },
   brandGroup: { display: 'flex', alignItems: 'center', gap: 12 },
-  brandLogo: {
-    width: 38,
-    height: 38,
-    borderRadius: 11,
-    background: 'linear-gradient(135deg, #FF6A3D 0%, #E5522A 100%)',
-    padding: 2,
-    boxShadow: '0 6px 18px rgba(255, 106, 61, 0.30)',
-  },
-  brandLogoInner: {
-    width: '100%',
-    height: '100%',
-    borderRadius: 9,
-    background: '#FFFFFF',
+  brandTextGroup: {
     display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
+    flexDirection: 'column',
+    gap: 3,
+    // Contornea sutil el texto para "hero de marca" ahora que no hay badge.
+    // La combinación wordmark + tagline funciona como identidad visual pura.
   },
-  brandLogoText: {
-    fontSize: 17,
-    fontWeight: 900,
-    color: '#FF6A3D',
-    letterSpacing: -0.5,
-  },
-  brandTextGroup: { display: 'flex', flexDirection: 'column', gap: 2 },
   brandName: {
-    fontSize: 15,
-    fontWeight: 700,
-    color: AdminTokens.ink,
-    letterSpacing: -0.3,
+    fontSize: 20,
+    fontWeight: 900,
+    // Gradient text con la paleta del logo (teal → orange).
+    background: 'linear-gradient(90deg, #2BC4B4 0%, #FF6A3D 100%)',
+    WebkitBackgroundClip: 'text',
+    WebkitTextFillColor: 'transparent',
+    backgroundClip: 'text',
+    color: 'transparent',
+    letterSpacing: 1.5,
     lineHeight: 1,
   },
   brandPill: {
     fontSize: 10,
     color: AdminTokens.inkSoft,
-    fontWeight: 600,
-    letterSpacing: 0.7,
+    fontWeight: 700,
+    letterSpacing: 1.2,
     textTransform: 'uppercase',
     lineHeight: 1,
   },
@@ -625,98 +648,10 @@ const modalStyles: Record<string, React.CSSProperties> = {
 /**
  * Font family cascade — Inter primero, fallbacks del sistema para no
  * romper si Google Fonts falla al cargar.
+ *
+ * La inyección global (link + reset + focus rings + media queries) vive
+ * en `src/lib/web-styles.web.ts` y se importa desde el layout raíz para
+ * cubrir todas las rutas web, no solo /admin.
  */
 export const ADMIN_FONT =
   '"Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
-
-/**
- * Inject Inter (Google Fonts) + keyframes + reglas responsivas.
- *
- * BREAKPOINT móvil: 900px. Debajo de eso el layout cambia a stack:
- *   - navbar sigue arriba (mismo)
- *   - mapa fijo debajo, edge-to-edge, mitad de la altura visible
- *   - panel izquierdo pasa a ancho completo, empieza debajo del mapa
- *
- * Usamos !important sobre las clases porque los inline styles del JSX
- * ganan por defecto en cascada.
- */
-if (typeof document !== 'undefined' && !document.getElementById('admin-global-styles')) {
-  // Preconnect a los CDNs de fonts para acelerar la primera carga.
-  const pc1 = document.createElement('link');
-  pc1.rel = 'preconnect';
-  pc1.href = 'https://fonts.googleapis.com';
-  document.head.appendChild(pc1);
-  const pc2 = document.createElement('link');
-  pc2.rel = 'preconnect';
-  pc2.href = 'https://fonts.gstatic.com';
-  pc2.crossOrigin = 'anonymous';
-  document.head.appendChild(pc2);
-
-  const fontLink = document.createElement('link');
-  fontLink.rel = 'stylesheet';
-  fontLink.href =
-    'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap';
-  document.head.appendChild(fontLink);
-
-  const styleEl = document.createElement('style');
-  styleEl.id = 'admin-global-styles';
-  styleEl.textContent = `
-    html, body, #root {
-      font-family: ${ADMIN_FONT};
-      font-feature-settings: 'cv11', 'ss01', 'ss03';
-      -webkit-font-smoothing: antialiased;
-      -moz-osx-font-smoothing: grayscale;
-    }
-    input, button, textarea, select {
-      font-family: inherit;
-    }
-
-    @keyframes admin-fade-in {
-      from { opacity: 0; }
-      to { opacity: 1; }
-    }
-    @keyframes admin-scale-in {
-      from { opacity: 0; transform: scale(0.94) translateY(4px); }
-      to { opacity: 1; transform: scale(1) translateY(0); }
-    }
-    @keyframes admin-preview-pulse {
-      0%, 100% { opacity: 1; }
-      50% { opacity: 0.55; }
-    }
-
-    /* ========================================================
-       RESPONSIVE — pantallas chicas: mapa arriba, panel abajo
-       ======================================================== */
-    @media (max-width: 900px) {
-      .admin-left-col {
-        width: 100vw !important;
-        padding-top: calc(64px + (100vh - 64px) / 2 + 20px) !important;
-        padding-left: 20px !important;
-        padding-right: 20px !important;
-      }
-      .admin-right-col {
-        left: 0 !important;
-        width: 100vw !important;
-        height: calc((100vh - 64px) / 2) !important;
-      }
-      .admin-map-canvas {
-        border-left: none !important;
-        border-bottom-style: solid !important;
-        border-bottom-width: 1px !important;
-        border-bottom-color: rgba(10, 15, 36, 0.10) !important;
-      }
-      /* Navbar: hide el bloque de user info; deja avatar + logout */
-      .admin-user-info { display: none !important; }
-      .admin-user-avatar-mobile { display: inline-flex !important; }
-      /* Route form card: reduce padding en mobile */
-      .admin-form-card { padding: 20px !important; }
-    }
-
-    /* Muy chico: reduce el navbar horizontal padding */
-    @media (max-width: 480px) {
-      .admin-nav-inner { padding: 0 14px !important; }
-      .admin-brand-pill { display: none !important; }
-    }
-  `;
-  document.head.appendChild(styleEl);
-}

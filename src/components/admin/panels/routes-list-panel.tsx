@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 
 import { AdminButton, AdminTokens } from '@/components/admin/admin-shell';
 import type { CombiRoute } from '@/data/types';
@@ -65,17 +65,50 @@ export function RoutesListPanel({
   const [search, setSearch] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('recent');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  // Filtros adicionales: empresa ('' = todas) y tipo.
+  const [empresaFilter, setEmpresaFilter] = useState<string>('');
+  const [tipoFilter, setTipoFilter] = useState<'all' | 'circular' | 'linear'>('all');
+
+  // Empresas únicas para el dropdown, ordenadas alfabéticamente.
+  const empresas = useMemo(() => {
+    const set = new Set<string>();
+    routes.forEach((r) => {
+      if (r.empresaName && r.empresaName !== '—') set.add(r.empresaName);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
+  }, [routes]);
+
+  // Reset del filtro de empresa si esa empresa desaparece (al eliminar la
+  // última ruta suya). Evita filtro "colgado" que oculta todo.
+  useEffect(() => {
+    if (empresaFilter && !empresas.includes(empresaFilter)) {
+      setEmpresaFilter('');
+    }
+  }, [empresas, empresaFilter]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return routes;
-    return routes.filter(
-      (r) =>
-        (r.codigo ?? '').toLowerCase().includes(q) ||
-        r.nombre_ruta.toLowerCase().includes(q) ||
-        r.empresaName.toLowerCase().includes(q),
-    );
-  }, [routes, search]);
+    return routes.filter((r) => {
+      if (q) {
+        const match =
+          (r.codigo ?? '').toLowerCase().includes(q) ||
+          r.nombre_ruta.toLowerCase().includes(q) ||
+          r.empresaName.toLowerCase().includes(q);
+        if (!match) return false;
+      }
+      if (empresaFilter && r.empresaName !== empresaFilter) return false;
+      if (tipoFilter === 'circular' && !r.esCircular) return false;
+      if (tipoFilter === 'linear' && r.esCircular) return false;
+      return true;
+    });
+  }, [routes, search, empresaFilter, tipoFilter]);
+
+  const filtersActive = empresaFilter !== '' || tipoFilter !== 'all' || search !== '';
+  const clearFilters = () => {
+    setSearch('');
+    setEmpresaFilter('');
+    setTipoFilter('all');
+  };
 
   const sorted = useMemo(() => {
     const arr = [...filtered];
@@ -151,6 +184,57 @@ export function RoutesListPanel({
         <span style={S.toolbarMeta}>
           {sorted.length} <span style={{ color: AdminTokens.inkFaint }}>de {routes.length}</span>
         </span>
+      </div>
+
+      {/* Filtros: empresa (dropdown) + tipo (segmented) + clear */}
+      <div style={S.filtersRow}>
+        <label style={S.filterLabel} htmlFor="empresa-filter">Empresa</label>
+        <select
+          id="empresa-filter"
+          value={empresaFilter}
+          onChange={(e) => setEmpresaFilter(e.target.value)}
+          style={S.filterSelect}>
+          <option value="">Todas ({empresas.length})</option>
+          {empresas.map((e) => (
+            <option key={e} value={e}>{e}</option>
+          ))}
+        </select>
+
+        <span style={S.filterLabel}>Tipo</span>
+        <div style={S.segmented} role="tablist" aria-label="Filtrar por tipo">
+          {(['all', 'circular', 'linear'] as const).map((v) => {
+            const active = tipoFilter === v;
+            const label = v === 'all' ? 'Todas' : v === 'circular' ? '↻ Circular' : '↑ Lineal';
+            const help =
+              v === 'circular'
+                ? 'Rutas unidireccionales: la combi va del inicio al final y regresa sin pasajeros.'
+                : v === 'linear'
+                  ? 'Rutas bidireccionales: la combi hace ida y vuelta por las mismas calles.'
+                  : undefined;
+            return (
+              <button
+                key={v}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                title={help}
+                onClick={() => setTipoFilter(v)}
+                style={{
+                  ...S.segmentedBtn,
+                  ...(active ? S.segmentedBtnActive : null),
+                  cursor: help ? 'help' : 'pointer',
+                }}>
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        {filtersActive && (
+          <button type="button" onClick={clearFilters} style={S.clearBtn}>
+            Limpiar filtros
+          </button>
+        )}
       </div>
 
       {loading && routes.length === 0 ? (
@@ -246,9 +330,15 @@ function RouteCard({
               S/ {row.tarifa.toFixed(2)}
             </span>
             <span
+              title={
+                row.esCircular
+                  ? 'Ruta circular / unidireccional: la combi va del inicio al final por un camino y no recoge pasajeros en el retorno.'
+                  : 'Ruta lineal / bidireccional: la combi hace ida y vuelta por las mismas calles, recogiendo en ambos sentidos.'
+              }
               style={{
                 ...S.metaChip,
                 ...(row.esCircular ? S.metaChipCircular : S.metaChipLinear),
+                cursor: 'help',
               }}>
               {row.esCircular ? '↻ Circular' : '↑ Lineal'}
             </span>
@@ -448,6 +538,74 @@ const S: Record<string, React.CSSProperties> = {
     color: AdminTokens.ink,
     fontWeight: 700,
     marginLeft: 4,
+  },
+  filtersRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    flexWrap: 'wrap',
+    marginTop: -2,
+  },
+  filterLabel: {
+    fontSize: 12,
+    color: AdminTokens.inkSoft,
+    fontWeight: 600,
+    letterSpacing: 0.2,
+  },
+  filterSelect: {
+    appearance: 'none',
+    borderStyle: 'solid',
+    borderWidth: 1,
+    borderColor: AdminTokens.borderStrong,
+    borderRadius: 10,
+    padding: '7px 28px 7px 12px',
+    fontSize: 13,
+    fontWeight: 600,
+    color: AdminTokens.ink,
+    outline: 'none',
+    background: `${AdminTokens.surface} url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%234A5170' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 10px center`,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+  },
+  segmented: {
+    display: 'inline-flex',
+    background: AdminTokens.surface,
+    borderStyle: 'solid',
+    borderWidth: 1,
+    borderColor: AdminTokens.borderStrong,
+    borderRadius: 999,
+    padding: 3,
+    gap: 2,
+  },
+  segmentedBtn: {
+    borderStyle: 'solid',
+    borderWidth: 0,
+    borderColor: 'transparent',
+    background: 'transparent',
+    padding: '5px 12px',
+    borderRadius: 999,
+    fontSize: 12,
+    fontWeight: 600,
+    color: AdminTokens.inkSoft,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    transition: 'background 0.15s, color 0.15s',
+  },
+  segmentedBtnActive: {
+    background: AdminTokens.ink,
+    color: '#FFFFFF',
+  },
+  clearBtn: {
+    borderStyle: 'solid',
+    borderWidth: 0,
+    borderColor: 'transparent',
+    background: 'transparent',
+    color: AdminTokens.primary,
+    fontSize: 12,
+    fontWeight: 700,
+    cursor: 'pointer',
+    padding: '4px 6px',
+    fontFamily: 'inherit',
   },
   emptyState: {
     padding: 60,

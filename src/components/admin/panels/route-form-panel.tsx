@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from 'react';
 
-import { AdminAlert, AdminButton, AdminTokens } from '@/components/admin/admin-shell';
+import {
+  AdminAlert,
+  AdminButton,
+  AdminTokens,
+  ConfirmDialog,
+} from '@/components/admin/admin-shell';
 import { RouteForm, type RouteFormInitial } from '@/components/admin/route-form';
 import type { LatLng } from '@/data/types';
 import { supabase } from '@/lib/supabase';
@@ -52,6 +57,22 @@ export function RouteFormPanel(props: RouteFormPanelProps) {
   const [loading, setLoading] = useState(isEdit);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [showDiscardModal, setShowDiscardModal] = useState(false);
+
+  // Interceptor de cancel: si hay cambios sin guardar, abre el modal;
+  // si no, cancela directamente. Cubre tanto el botón "← Volver a rutas"
+  // del header del panel como el "Cancelar" del RouteForm.
+  const requestCancel = () => {
+    if (isDirty) setShowDiscardModal(true);
+    else props.onCancel();
+  };
+
+  const confirmDiscard = () => {
+    setShowDiscardModal(false);
+    setIsDirty(false); // limpia el listener beforeunload antes del unmount
+    props.onCancel();
+  };
 
   useEffect(() => {
     if (!isEdit || !routeId) return;
@@ -126,7 +147,7 @@ export function RouteFormPanel(props: RouteFormPanelProps) {
         <div>
           <button
             type="button"
-            onClick={props.onCancel}
+            onClick={requestCancel}
             style={S.backBtn}
             aria-label="Volver a la lista de rutas">
             ← Volver a rutas
@@ -164,12 +185,32 @@ export function RouteFormPanel(props: RouteFormPanelProps) {
             mode={isEdit ? 'edit' : 'create'}
             routeId={routeId}
             initial={initial}
-            onSuccess={(id) => props.onSuccess(id)}
-            onCancel={props.onCancel}
+            onSuccess={(id) => {
+              setIsDirty(false); // limpia beforeunload antes del navigate
+              props.onSuccess(id);
+            }}
+            onCancel={requestCancel}
             onPolylineChange={props.onPolylinePreview}
+            onDirtyChange={setIsDirty}
           />
         ) : null}
       </section>
+
+      <ConfirmDialog
+        open={showDiscardModal}
+        title="Descartar cambios"
+        description={
+          <>
+            Tienes cambios sin guardar en este formulario. Si sales ahora,
+            todo lo que llenaste se perderá.
+          </>
+        }
+        confirmLabel="Descartar y salir"
+        cancelLabel="Seguir editando"
+        kind="danger"
+        onConfirm={confirmDiscard}
+        onCancel={() => setShowDiscardModal(false)}
+      />
     </div>
   );
 }
